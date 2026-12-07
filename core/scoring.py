@@ -54,7 +54,10 @@ def finding_cvss(finding: Any) -> tuple[float, bool]:
 
 
 #: Fiabilité de la preuve : un finding « scanner » ne pèse pas comme un PoC.
-CONFIDENCE_FACTOR = {"confirmed": 1.0, "firm": 0.8, "tentative": 0.45, "scanner": 0.3}
+#: Poids de la confiance dans le score. ``refuted`` = 0.0 : un constat démenti par
+#: un test négatif ne doit plus peser dans le risque affiché.
+CONFIDENCE_FACTOR = {"confirmed": 1.0, "firm": 0.8, "tentative": 0.45,
+                     "scanner": 0.3, "refuted": 0.0}
 
 #: Poids de la criticité métier du service concerné.
 ASSET_FACTOR = {"critical": 1.15, "high": 1.05, "medium": 1.0, "low": 0.9}

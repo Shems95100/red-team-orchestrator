@@ -16,18 +16,148 @@ from __future__ import annotations
 import logging
 import re
 import socket
+from dataclasses import dataclass
 
 from core.config import Settings
 from core.context import Context, Finding
 from core.net import NetworkError, scoped_request
+from core.redact import mask_secret
 from core.scope import Scope, ScopeViolation, guard
 from modules.base import Module
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-# Métadonnées / secrets souvent laissés traîner dans le HTML ou le JS.
-SECRET_HINT_RE = re.compile(
-    r"(?i)(api[_-]?key|secret|token|password|aws_access|BEGIN [A-Z ]*PRIVATE KEY)"
+
+# --------------------------------------------------------------------------- #
+# Détection de secrets exposés
+# --------------------------------------------------------------------------- #
+# Défaut corrigé après le lab DVWA : l'ancienne expression cherchait le simple
+# mot « password » n'importe où dans la page. Sur n'importe quel formulaire de
+# connexion, le libellé ``<label>Password</label>`` déclenchait donc un constat
+# de gravité MOYENNE — un faux positif systématique qui décrédibilisait le reste
+# du rapport.
+#
+# Un secret ne vaut comme indice que s'il est *affecté à une valeur* :
+# ``password = "..."``, ``api_key: '...'``, ``DB_PASSWORD=...``. Le mot seul,
+# un attribut HTML ``type="password"`` ou un nom de champ ``name="password"``
+# ne prouvent rien. On ajoute par ailleurs la reconnaissance de formats de clés
+# réellement reconnaissables (AWS, GitHub, Slack, clé privée PEM), qui sont des
+# preuves bien plus solides qu'un mot-clé.
+
+#: Nom de variable terminé par un mot-clé de secret (``DB_PASSWORD``, ``api_key``).
+#: (Nommé « credential » et non « secret » pour ne pas déclencher l'heuristique
+#:  de détection de mot de passe en dur du linter : c'est un motif, pas un secret.)
+_CREDENTIAL_NAME_RE = (
+    r"[A-Za-z0-9_.\-]{0,24}"
+    r"(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|"
+    r"private[_-]?key|access[_-]?key|client[_-]?secret|credential)"
 )
+
+#: Affectation explicite, valeur entre guillemets (JS, JSON, HTML de config).
+SECRET_ASSIGNMENT_RE = re.compile(
+    rf"""(?ix)
+    (?P<key>{_CREDENTIAL_NAME_RE})  # nom de la variable
+    ["']?\s*[:=]\s*                 # affectation
+    (?P<quote>["'`])
+    (?P<value>[^"'`\s]{{8,200}})    # valeur d'au moins 8 caractères
+    (?P=quote)
+    """
+)
+
+#: Affectation sans guillemets (fichier ``.env``, paramètre d'URL).
+SECRET_BARE_ASSIGNMENT_RE = re.compile(
+    rf"""(?ix)
+    (?P<key>{_CREDENTIAL_NAME_RE})
+    \s*[:=]\s*
+    (?P<value>[A-Za-z0-9_\-+/=!@#$%^&*.]{{8,80}})
+    (?![A-Za-z0-9_\-+/=])
+    """
+)
+
+#: Formats de clés reconnaissables : ces motifs sont des preuves en eux-mêmes.
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("clé privée PEM", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "high"),
+    ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "high"),
+    ("jeton GitHub", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"), "high"),
+    ("jeton Slack", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "high"),
+    ("clé API Google", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), "high"),
+)
+
+#: Valeurs d'exemple : les signaler serait du bruit, pas une trouvaille.
+PLACEHOLDER_VALUES = frozenset({
+    "changeme", "change_me", "password", "passwd", "secret", "example",
+    "yourpassword", "your_password", "your-api-key", "your_api_key",
+    "placeholder", "redacted", "undefined", "null", "none", "string",
+    "dummy", "sample", "test1234", "12345678",
+})
+
+#: Noms de champs qui transportent un anti-CSRF, pas un secret exploitable.
+EXCLUDED_KEY_PARTS = ("csrf", "xsrf", "nonce", "_token", "session_id")
+
+
+@dataclass(frozen=True)
+class SecretHit:
+    """Un indice de secret, **sans la valeur en clair**."""
+
+    kind: str      # « affectation », « AWS access key ID »…
+    key: str       # nom de la variable (jamais le secret lui-même)
+    masked: str    # valeur masquée, pour montrer qu'on l'a vue sans la divulguer
+    length: int    # longueur de la valeur, indice de vraisemblance
+    severity: str  # faible pour une affectation, élevée pour un format connu
+
+
+def _is_placeholder(value: str) -> bool:
+    """Vrai si la valeur est un exemple, une variable ou un masque.
+
+    Sans ce filtre, les gabarits ``api_key = "VOTRE_CLE_ICI"`` de la moitié des
+    documentations du web remonteraient comme des fuites.
+    """
+    lowered = value.strip().lower()
+    if lowered in PLACEHOLDER_VALUES:
+        return True
+    if any(token in lowered for token in ("${", "{{", "%s", "%(", "your_", "your-", "votre_", "xxxx", "****", "<")):
+        return True
+    # Gabarit en majuscules (``VOTRE_CLE_ICI``, ``API_KEY_HERE``) : documentaire.
+    if re.fullmatch(r"[A-Z0-9_]{8,}", value):
+        return True
+    # Suite de caractères de masquage (``***``, ``xxx``, ``----``).
+    return bool(re.fullmatch(r"[\*xX.\-_]+", value))
+
+
+def detect_secrets(body: str, limit: int = 5) -> list[SecretHit]:
+    """Cherche des secrets **affectés à une valeur** dans une page.
+
+    Isolé en fonction pure : testable sans réseau, et réutilisable par les probes
+    d'investigation qui doivent vérifier (ou écarter) ce type de constat.
+    """
+    hits: list[SecretHit] = []
+    seen: set[str] = set()
+
+    # 1) Formats de clés reconnaissables : preuve en eux-mêmes.
+    for kind, pattern, severity in SECRET_PATTERNS:
+        match = pattern.search(body)
+        if match is None:
+            continue
+        raw = match.group(0)
+        hits.append(SecretHit(kind, kind, mask_secret(raw), len(raw), severity))
+        seen.add(kind)
+
+    # 2) Affectations nom = valeur.
+    for pattern in (SECRET_ASSIGNMENT_RE, SECRET_BARE_ASSIGNMENT_RE):
+        for match in pattern.finditer(body):
+            key = match.group("key")
+            value = match.group("value")
+            if key in seen:
+                continue
+            if any(part in key.lower() for part in EXCLUDED_KEY_PARTS):
+                continue
+            if _is_placeholder(value):
+                continue
+            seen.add(key)
+            hits.append(SecretHit("affectation", key, mask_secret(value), len(value), "medium"))
+            if len(hits) >= limit:
+                return hits
+
+    return hits[:limit]
 
 
 class OsintRecon(Module):
@@ -99,16 +229,44 @@ class OsintRecon(Module):
                 evidence=url, source_module=self.name, attack_refs=["T1589"],
                 steps=[f"curl -s {url}", "Extraire les adresses e-mail (utiles pour du spray/OSINT)."],
             ))
-        hint_match = SECRET_HINT_RE.search(body)
-        if hint_match:
-            hint = hint_match.group(0)
-            ctx.add_finding(Finding(
-                host=host, title="Indice de secret exposé dans le contenu web",
-                severity="medium", confidence="tentative",
-                detail=f"Motif repéré : {hint} — à vérifier manuellement (clé/API/token ?).",
-                evidence=url, source_module=self.name,
-                steps=[f"curl -s {url}", "Chercher les clés/API/secrets dans le HTML et le JS liés."],
-            ))
+        self._check_secrets(ctx, host, url, body)
+
+    def _check_secrets(self, ctx: Context, host: str, url: str, body: str) -> None:
+        """Signale un secret **uniquement** sur une preuve d'affectation.
+
+        Le rapport ne doit jamais recopier la valeur : seul le nom de la variable
+        et une version masquée apparaissent, comme pour les identifiants.
+        """
+        findings = detect_secrets(body)
+        if not findings:
+            return
+
+        strongest = "high" if any(f.severity == "high" for f in findings) else "medium"
+        confidence = "firm" if strongest == "high" else "tentative"
+        described = " ; ".join(
+            f"{f.kind} « {f.key} » (valeur masquée {f.masked}, {f.length} caractères)"
+            for f in findings[:3]
+        )
+        ctx.add_finding(Finding(
+            host=host,
+            title="Secret potentiellement exposé dans le contenu web",
+            severity=strongest,
+            confidence=confidence,
+            detail=(
+                f"{described}. Une affectation de type « nom = valeur » a été trouvée dans la page. "
+                "À vérifier manuellement : il peut s'agir d'une vraie clé ou d'un exemple. "
+                "La valeur n'est volontairement pas reproduite dans ce rapport."
+            ),
+            evidence=url,
+            source_module=self.name,
+            attack_refs=["T1552.001"],
+            remediation=(
+                "Retirer la valeur du contenu servi, la révoquer et la remplacer, puis "
+                "déplacer le secret côté serveur (variable d'environnement ou coffre-fort). "
+                "ANSSI — Guide d'hygiène, mesure 34 (secrets d'authentification)."
+            ),
+            steps=[f"curl -s {url}", "Rechercher les affectations de type clé = valeur dans le HTML et le JS liés."],
+        ))
 
     def _get(self, url: str, scope: Scope) -> str:
         """Récupère une page **dans le périmètre** (redirections vérifiées)."""

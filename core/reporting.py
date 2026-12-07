@@ -50,6 +50,7 @@ SEV_LABEL = {
 SEV_WEIGHT = {"critical": 40, "high": 25, "medium": 10, "low": 3, "info": 0}
 CONF_LABEL = {
     "confirmed": "CONFIRMÉ (test reproductible)",
+    "refuted": "ÉCARTÉ (test négatif)",
     "firm": "ÉLEVÉE (observation directe)",
     "tentative": "À VÉRIFIER (indice, non confirmé)",
     "scanner": "SIGNALÉ PAR SCANNER (non vérifié)",

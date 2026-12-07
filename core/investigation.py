@@ -591,9 +591,12 @@ class InvestigationEngine:
 
         if result.outcome == ProbeOutcome.REFUTES:
             # Faux positif écarté : on ferme la branche, c'est un résultat utile.
+            # Le finding d'origine doit être marqué dans le rapport, sinon le
+            # lecteur voit un constat que l'outil lui-même vient de démentir.
             hyp.open = False
             hyp.closed_reason = StopReason.SUFFICIENT_PROOF
             hyp.notes.append("Hypothèse réfutée par un test (faux positif écarté).")
+            self._refute_finding(ctx, hyp, result)
             return
 
         if result.outcome == ProbeOutcome.SUPPORTS:
@@ -630,8 +633,57 @@ class InvestigationEngine:
             ctx.log("investigation", f"Chaînage : {hyp.id} → {child.id} ({child.title})")
 
     # --- sortie : un finding confirmé rejoint le rapport existant ---------- #
+    @staticmethod
+    def _normalise_title(title: str) -> str:
+        """Titre comparable : sans marqueur de statut, minuscules, espaces réduits."""
+        cleaned = title.replace("[confirmé]", " ").replace("[écarté]", " ")
+        return " ".join(cleaned.lower().split())
+
+    def _find_existing_finding(self, ctx: Context, hyp: Hypothesis) -> Finding | None:
+        """Finding déjà rapporté par un module et correspondant à cette hypothèse.
+
+        Les hypothèses d'amorce reprennent le titre du finding qui les a créées :
+        on peut donc retrouver l'original et éviter un doublon dans le rapport.
+        """
+        wanted = self._normalise_title(hyp.title)
+        for finding in ctx.findings:
+            if finding.host != hyp.target:
+                continue
+            if self._normalise_title(finding.title) == wanted:
+                return finding
+        return None
+
+    def _refute_finding(self, ctx: Context, hyp: Hypothesis, result: ProbeResult) -> None:
+        """Marque comme écarté le finding dont l'hypothèse vient d'être démentie.
+
+        On ne supprime pas la trace : on rétrograde le constat en information et
+        on écrit pourquoi, pour que le rapport reste auditable.
+        """
+        finding = self._find_existing_finding(ctx, hyp)
+        if finding is None or finding.confidence == "refuted":
+            return
+        finding.severity = "info"
+        finding.confidence = "refuted"
+        if not finding.title.startswith("[écarté]"):
+            finding.title = f"[écarté] {finding.title}"
+        reason = (result.evidence or result.note or "test négatif").strip()
+        finding.detail = (
+            f"{finding.detail} " if finding.detail else ""
+        ) + f"Écarté par investigation adaptative : {reason}"
+        ctx.log("investigation", f"Faux positif écarté : {finding.title[:70]}")
+
     def _emit_finding(self, ctx: Context, hyp: Hypothesis) -> None:
         if hyp.confidence < Confidence.CONFIRMED:
+            return
+        existing = self._find_existing_finding(ctx, hyp)
+        if existing is not None:
+            # Déjà rapporté par le module qui l'a détecté : on confirme sur place.
+            # Émettre un second finding « [confirmé] … » doublait chaque constat
+            # web et faussait le décompte du rapport.
+            if (existing.confidence or "tentative").lower() in {"tentative", "scanner"}:
+                existing.confidence = "confirmed"
+            hyp.notes.append("Constat déjà présent dans le rapport : confirmé, non dupliqué.")
+            ctx.log("investigation", f"Confirmé sans doublon : {existing.title[:70]}")
             return
         sev = "high" if hyp.impact >= ImpactStatus.DEMONSTRATED else "medium"
         ctx.add_finding(Finding(

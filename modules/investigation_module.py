@@ -27,6 +27,7 @@ from core.investigation import (
 )
 from core.scope import Scope
 from modules.base import Module
+from modules.verification_probes import default_verification_probes
 
 
 class InvestigationModule(Module):
@@ -41,7 +42,9 @@ class InvestigationModule(Module):
         authorization: Authorization | None = None,
         proof: ProofPolicy | None = None,
     ) -> None:
-        self.probes = list(probes or [])
+        # Par défaut, les probes de vérification standard (lecture seule).
+        # ``probes=[]`` reste possible pour désactiver explicitement toute probe.
+        self.probes = default_verification_probes() if probes is None else list(probes)
         self.budget = budget
         self.authorization = authorization
         self.proof = proof
