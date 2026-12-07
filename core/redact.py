@@ -29,6 +29,18 @@ _KV_RE = re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:
 _URL_CREDS_RE = re.compile(r"(?P<scheme>[a-z][a-z0-9+.\-]*)://(?P<user>[^:/@\s]+):(?P<pwd>[^@/\s]+)@")
 _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
+#: Étiquettes de version/tag d'image qui ne sont pas des mots de passe.
+#: Défaut observé en lab : ``dperson/samba:latest`` devenait
+#: ``dperson/sa***:la***`` dans le rapport — une preuve corrompue à cause d'un
+#: masquage trop zélé. Un tag est identifié par son contexte (précédé de ``/``)
+#: ou par sa forme (``latest``, ``1.2``, ``v3``).
+IMAGE_TAGS = frozenset({
+    "latest", "stable", "slim", "alpine", "bookworm", "bullseye", "buster",
+    "noble", "jammy", "focal", "edge", "main", "debian", "ubuntu",
+})
+
+_VERSION_TAG_RE = re.compile(r"^v?\d+(?:\.\d+){0,3}$")
+
 
 def mask_secret(value: str, keep: int = KEEP_PREFIX) -> str:
     """Masque une valeur en ne gardant qu'un préfixe court.
@@ -46,7 +58,7 @@ def mask_secret(value: str, keep: int = KEEP_PREFIX) -> str:
 
 
 def _is_credential_pair(user: str, password: str) -> bool:
-    """Filtre les faux positifs ``host:port`` et ``http://…``.
+    """Filtre les faux positifs ``host:port``, ``http://…`` et ``image:tag``.
 
     On ne masque que si les deux côtés ressemblent à des identifiants : le côté
     droit ne doit pas être un port, et le côté gauche ne doit pas être une IP.
@@ -55,6 +67,20 @@ def _is_credential_pair(user: str, password: str) -> bool:
         return False
     # Un port (80, 8080, 443…) n'est pas un mot de passe.
     return not (password.isdigit() and len(password) <= 5)
+
+
+def _is_image_tag(text: str, match: re.Match[str]) -> bool:
+    """La paire ``mot:mot`` est-elle une référence d'image (``samba:latest``) ?
+
+    Deux indices : le contexte (le membre de gauche suit une barre oblique,
+    comme dans ``dperson/samba:latest``) et la forme du membre de droite
+    (``latest``, ``v1``, ``3.13``). Sans ce filtre, toute preuve citant une
+    image Docker devenait illisible.
+    """
+    if text[: match.start()].endswith("/"):
+        return True
+    password = match.group("pass")
+    return password.lower() in IMAGE_TAGS or bool(_VERSION_TAG_RE.match(password))
 
 
 def redact_text(text: str) -> str:
@@ -70,7 +96,7 @@ def redact_text(text: str) -> str:
 
     def _pair(match: re.Match[str]) -> str:
         user, password = match.group("user"), match.group("pass")
-        if not _is_credential_pair(user, password):
+        if not _is_credential_pair(user, password) or _is_image_tag(text, match):
             return match.group(0)
         return f"{mask_secret(user)}:{mask_secret(password)}"
 

@@ -98,7 +98,7 @@ dans le rapport : sans elle, le module ne produit rien plutôt que de deviner.
 | recon | `OsintRecon` | OSINT passif (dorks, secrets exposés) sans trafic vers la cible | Source publique citée |
 | enum | `HttpEnum` | Pages, technologies, en-têtes de sécurité | Réponse HTTP capturée |
 | enum | `WebProbe` | Preuves web réelles, captures conservées sur disque | Corps + en-têtes |
-| enum | `SmbEnum` | Négociation SMB réelle (SMB1/SMB2), y compris sur ports non standard | Trame de négociation acceptée |
+| enum | `SmbEnum` | Négociation SMB réelle (SMB1/SMB2) sur tout port, puis énumération des partages par `smbclient` (natif ou conteneurisé) | Trame acceptée ou listing `-N` réel |
 | enum | `AdEnum`, `WinRmEnum`, `IdentityEnum` | AD/LDAP/Kerberos, WinRM/RDP, surfaces d'identité | Réponse du service |
 | vuln | `AiPlanner` | Hypothèses, chemins d'attaque et plan de vérification déduits de l'observé | Rien d'inventé : tout part d'un fait |
 | vuln | `CveLookup` | Matching CVE réel via l'API NVD (clé en variable d'environnement) | Produit + version observés |
@@ -160,6 +160,18 @@ sont déjà occupés par le système. C'est justement le cas que le module `SmbE
 gère par **négociation de protocole** plutôt que par numéro de port : il envoie
 une vraie trame `NEGOTIATE` SMB1 et reconnaît le serveur à sa réponse.
 
+Une fois SMB confirmé, le module énumère les partages avec `smbclient -L -N`
+(session anonyme). Ce binaire n'existe pas sous Windows : s'il est absent mais
+que Docker est présent, le client est exécuté dans une image dédiée et joint le
+port publié via `host.docker.internal`. Face à Samba 3.0.x, qui ne parle que
+SMB1, un second essai force `NT1` — mais **seulement** si l'échec est un échec
+de négociation, jamais après un refus d'authentification.
+
+Le healthcheck de DVWA utilise PHP et non `curl` : l'image `vulnerables/web-dvwa`
+ne contient ni `curl` ni `wget`, si bien qu'un healthcheck `curl` échouait
+systématiquement (« not found ») et affichait le conteneur `unhealthy` alors que
+l'application répondait `200`.
+
 ```bash
 docker compose --profile metasploitable up -d
 python main.py --scope scope.lab.yaml --targets 127.0.0.1 --mode validate \
@@ -218,7 +230,7 @@ le raisonnement du bot et le plan de remédiation.
 
 **Score global de la mission : 72/100 — ÉLEVÉ.**
 
-| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max |
+| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max (est.) |
 |---|---:|---|---:|---|---:|
 | `10.10.10.10` | 72 | ÉLEVÉ | 88 | 4 (1/2) | 9.8 |
 
@@ -269,13 +281,14 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 360 tests, aucun accès réseau
+python -m pytest -q                     # 380 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **360 tests** passent en moins de 10 secondes ; Nmap et le NVD sont mockés.
-- **Couverture du cœur (`core/`) : ~92 %** ; la CI échoue sous 80 %.
+- **380 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **Couverture : 92 % sur `core/`, 84 % sur `core/` + `modules/`** (mesurée, non estimée) ;
+  la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.
 
@@ -328,6 +341,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Injections prouvées : SQLi (erreur/UNION/aveugle), XSS réfléchie, RCE
 - [x] Session réutilisée après authentification pour tester derrière le login
 - [x] Détection SMB par négociation de protocole (ports non standard)
+- [x] Énumération SMB réelle (partages, session nulle) avec repli conteneurisé
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [ ] Connecteur Nessus/OpenVAS (import de résultats)
 - [ ] Exécution parallèle bornée multi-cibles

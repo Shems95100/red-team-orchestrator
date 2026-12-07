@@ -78,8 +78,14 @@ def test_nmap_scan_is_invoked_with_explicit_stdin(recorder) -> None:
     assert cmd[cmd.index("-p") + 1] == "80,443"
 
 
-def test_smb_null_session_is_invoked_with_explicit_stdin(recorder) -> None:
-    """smbclient doit passer un stdin explicite lui aussi."""
+def test_smb_null_session_is_invoked_with_explicit_stdin(recorder, monkeypatch) -> None:
+    """smbclient doit passer un stdin explicite lui aussi.
+
+    Le mode est forcé à ``native`` : sur une machine sans ``smbclient`` mais
+    avec Docker, le module bascule sur le conteneur, et le test mesurerait
+    l'environnement au lieu du comportement à vérifier.
+    """
+    monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "native"))
     ctx = Context()
     # Le port est explicite : smbclient doit interroger le port réellement
     # découvert, pas le 445 par défaut (lab Docker = port publié en haut).
@@ -87,6 +93,9 @@ def test_smb_null_session_is_invoked_with_explicit_stdin(recorder) -> None:
 
     _assert_devnull_stdin(recorder)
     assert recorder.calls[0][0][0] == "smbclient"
+    assert "-p" in recorder.calls[0][0]
+    assert recorder.calls[0][0][recorder.calls[0][0].index("-p") + 1] == "4445"
+    assert "-N" in recorder.calls[0][0], "session nulle : aucun identifiant fourni"
 
 
 def test_nmap_smb_scripts_are_invoked_with_explicit_stdin(recorder) -> None:

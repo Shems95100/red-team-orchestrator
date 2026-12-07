@@ -64,6 +64,18 @@ STOPWORDS = frozenset({
     "en", "et", "sur", "au", "aux", "dans", "par", "pour", "selon", "est",
 })
 
+#: Sujets techniques dont la confusion fausse la déduplication.
+#: Défaut observé en lab : « Version du serveur SMB divulguée » et « Version du
+#: serveur web divulguée » se ressemblent à 0,75 (le seuil exact) et ont été
+#: fusionnées. Le constat SMB a alors disparu du rapport et hérité de la
+#: remédiation Apache — une information fausse pour Samba. Deux titres qui
+#: nomment des protocoles **disjoints** ne parlent pas de la même cause racine.
+PROTOCOL_SUBJECTS = frozenset({
+    "smb", "netbios", "ssh", "ftp", "smtp", "ldap", "kerberos", "winrm",
+    "rdp", "mysql", "postgres", "postgresql", "redis", "mongodb", "tomcat",
+    "apache", "nginx", "web", "http", "https", "tls", "ssl", "snmp",
+})
+
 #: Seuil de recouvrement (Jaccard) au-delà duquel deux titres disent la même chose.
 SIMILARITY_THRESHOLD = 0.75
 
@@ -111,9 +123,20 @@ def similarity(left: frozenset[str], right: frozenset[str]) -> float:
     return len(left & right) / len(union) if union else 0.0
 
 
+def _subjects(title: str) -> frozenset[str]:
+    """Sujets techniques nommés par un titre (``smb``, ``web``, ``ssh``…)."""
+    words = set(_WORD_RE.findall(_strip_accents(title.lower())))
+    return frozenset(words & PROTOCOL_SUBJECTS)
+
+
 def _same_cause(left: Finding, right: Finding) -> bool:
     """Deux findings décrivent-ils la même cause racine ?"""
     if left.host != right.host:
+        return False
+    subjects_a, subjects_b = _subjects(left.title), _subjects(right.title)
+    if subjects_a and subjects_b and not (subjects_a & subjects_b):
+        # Protocoles différents (« SMB » vs « web ») : causes racines distinctes,
+        # même si les titres se ressemblent. On ne fusionne pas.
         return False
     key_a, key_b = (left.dedup_key or "").strip(), (right.dedup_key or "").strip()
     # Un même module peut signaler la même faiblesse sur deux points d'entrée
@@ -247,6 +270,7 @@ def duplicates(ctx: Context) -> list[tuple[str, str]]:
 __all__ = [
     "CONFIDENCE_RANK",
     "MAX_MERGED_EVIDENCE",
+    "PROTOCOL_SUBJECTS",
     "SEVERITY_RANK",
     "SIMILARITY_THRESHOLD",
     "dedupe",

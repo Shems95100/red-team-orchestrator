@@ -54,6 +54,28 @@ class TestRedact:
         for text in ("http://lab.local:8080/admin", "10.0.0.5:22 open", "192.168.1.10:443"):
             assert redact_text(text) == text
 
+    def test_docker_image_tag_is_not_masked(self):
+        """Régression : ``dperson/samba:latest`` devenait ``dperson/sa***:la***``.
+
+        Constaté dans un rapport réel : la preuve citant l'image du client SMB
+        était corrompue par un masquage trop zélé, alors qu'un tag d'image n'est
+        pas un secret.
+        """
+        for text in (
+            "smbclient (conteneur dperson/samba:latest) -L //127.0.0.1",
+            "image mysql:8.0 inspectée",
+            "python:3.13",
+            "samba:stable",
+        ):
+            assert redact_text(text) == text, redact_text(text)
+
+    def test_credentials_are_still_masked_next_to_an_image(self):
+        """Le filtre d'image ne doit pas relâcher le masquage des vrais secrets."""
+        out = redact_text("dperson/samba:latest puis admin:admin")
+        assert "dperson/samba:latest" in out
+        assert "ad***:ad***" in out
+        assert "admin:admin" not in out
+
     def test_empty_text_is_returned_unchanged(self):
         assert redact_text("") == ""
 

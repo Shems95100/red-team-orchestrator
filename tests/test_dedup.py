@@ -61,6 +61,38 @@ class TestExplicitKey:
         assert dedupe(ctx) == 1
         assert len(ctx.findings) == 1
 
+    def test_different_protocols_are_not_merged(self):
+        """Régression : « version SMB » et « version web » étaient fusionnées.
+
+        Défaut observé en lab : leurs titres se ressemblent à 0,75 — le seuil
+        exact — et la fusion a fait disparaître le constat SMB, qui a hérité de
+        la remédiation Apache (« ServerTokens Prod »), inapplicable à Samba.
+        """
+        ctx = _ctx(
+            Finding(host=HOST, title="Version du serveur web divulguée",
+                    severity="medium", source_module="web-probe",
+                    dedup_key="banner:8080"),
+            Finding(host=HOST, title="Version du serveur SMB divulguée — port 4139",
+                    severity="low", source_module="smb-enum",
+                    dedup_key="smb-version:4139"),
+        )
+        assert dedupe(ctx) == 0
+        assert len(ctx.findings) == 2
+        titles = [f.title for f in ctx.findings]
+        assert any("SMB" in t for t in titles)
+        assert any("web" in t for t in titles)
+
+    def test_same_protocol_still_merges_across_modules(self):
+        """Le filtre de protocole ne doit pas casser les constats croisés web."""
+        ctx = _ctx(
+            Finding(host=HOST, title="En-têtes de sécurité HTTP manquants",
+                    severity="medium", source_module="web-probe"),
+            Finding(host=HOST, title="En-têtes de sécurité manquants",
+                    severity="low", source_module="http-enum"),
+        )
+        assert dedupe(ctx) == 1
+        assert ctx.findings[0].merged_from == ["http-enum"]
+
     def test_same_module_on_two_endpoints_is_not_merged(self):
         """Deux pages injectables = deux constats, malgré des titres presque identiques."""
         ctx = _ctx(

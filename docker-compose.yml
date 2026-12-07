@@ -27,12 +27,20 @@ services:
     environment:
       # Mot de passe de la base interne au conteneur (lab jetable uniquement).
       MYSQL_PASS: "rto-lab-only"
+    # L'image DVWA ne contient ni curl ni wget : un healthcheck qui les appelle
+    # échoue toujours (« /bin/sh: 1: curl: not found ») et le conteneur reste
+    # « unhealthy » alors qu'il répond. On utilise PHP, présent par construction.
+    # Le test vérifie qu'Apache + PHP servent bien la page de connexion.
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost/login.php >/dev/null || exit 1"]
+      test:
+        - CMD-SHELL
+        - >-
+          php -r 'exit(@file_get_contents("http://127.0.0.1/login.php") === false ? 1 : 0);'
       interval: 15s
       timeout: 5s
       retries: 10
-      start_period: 30s
+      # La première initialisation (import du schéma MySQL) est lente.
+      start_period: 90s
 
   juice-shop:
     image: bkimminich/juice-shop:latest

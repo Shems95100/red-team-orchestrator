@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import subprocess
 import threading
 
 from core.context import Context, Service
@@ -116,6 +117,214 @@ class TestNegotiate:
         assert sent[4:8] == b"\xffSMB"
         assert sent[8:9] == b"\x72", "SMB_COM_NEGOTIATE attendu"
         assert b"NT LM 0.12" in sent
+
+
+#: Sortie réelle de ``smbclient -L //127.0.0.1 -p 4445 -N -m NT1`` contre
+#: Metasploitable 2 (Samba 3.0.20). Sert de référence aux tests de parsing.
+REAL_OUTPUT = """Anonymous login successful
+
+\tSharename       Type      Comment
+\t---------       ----      -------
+\tprint$          Disk      Printer Drivers
+\ttmp             Disk      oh noes!
+\topt             Disk
+\tIPC$            IPC       IPC Service (34e80a382307 server (Samba 3.0.20-Debian))
+\tADMIN$          IPC       IPC Service (34e80a382307 server (Samba 3.0.20-Debian))
+Reconnecting with SMB1 for workgroup listing.
+Anonymous login successful
+
+\tServer               Comment
+\t---------            -------
+
+\tWorkgroup            Master
+\t---------            -------
+\tWORKGROUP            34E80A382307
+"""
+
+DENIED_OUTPUT = """session setup failed: NT_STATUS_LOGON_FAILURE
+"""
+
+
+class TestShareParsing:
+    def test_real_output_is_parsed(self):
+        facts = SmbEnum.parse_smbclient(REAL_OUTPUT)
+        assert facts["anonymous"] is True
+        names = [name for name, _, _ in facts["shares"]]
+        assert names == ["print$", "tmp", "opt", "IPC$", "ADMIN$"]
+        assert facts["server"] == "Samba 3.0.20-Debian"
+
+    def test_share_types_are_preserved(self):
+        facts = SmbEnum.parse_smbclient(REAL_OUTPUT)
+        kinds = {name: kind for name, kind, _ in facts["shares"]}
+        assert kinds["tmp"] == "Disk"
+        assert kinds["IPC$"] == "IPC"
+
+    def test_header_lines_are_not_shares(self):
+        """« Sharename » et les tirets ne doivent pas devenir des partages."""
+        names = [name for name, _, _ in SmbEnum.parse_smbclient(REAL_OUTPUT)["shares"]]
+        assert "Sharename" not in names
+        assert not any(set(name) == {"-"} for name in names)
+
+    def test_denied_session_is_not_anonymous(self):
+        facts = SmbEnum.parse_smbclient(DENIED_OUTPUT)
+        assert facts["anonymous"] is False
+        assert facts["denied"] is True
+        assert facts["shares"] == []
+
+    def test_empty_output_is_harmless(self):
+        facts = SmbEnum.parse_smbclient("")
+        assert facts == {"anonymous": False, "shares": [], "server": None, "denied": False}
+
+
+class TestCommandBuild:
+    def test_native_command_targets_host_and_port(self):
+        cmd = SmbEnum.build_smbclient_command("10.10.10.10", 445, "native")
+        assert cmd[0] == "smbclient"
+        assert "//10.10.10.10" in cmd
+        assert cmd[cmd.index("-p") + 1] == "445"
+        assert "-N" in cmd, "session anonyme : aucun identifiant fourni"
+        assert "-m" not in cmd, "le protocole ne doit pas être bridé par défaut"
+
+    def test_docker_command_maps_loopback_to_host_gateway(self):
+        """127.0.0.1 dans un conteneur désigne le conteneur, pas la cible."""
+        for loopback in ("127.0.0.1", "localhost", "::1"):
+            cmd = SmbEnum.build_smbclient_command(loopback, 4445, "docker")
+            assert "//host.docker.internal" in cmd, cmd
+            assert f"//{loopback}" not in cmd
+            assert "--entrypoint" in cmd and "smbclient" in cmd
+
+    def test_docker_command_keeps_real_ip(self):
+        cmd = SmbEnum.build_smbclient_command("10.10.10.10", 445, "docker")
+        assert "//10.10.10.10" in cmd
+        assert "host.docker.internal" not in cmd
+
+    def test_legacy_mode_sets_both_min_and_max(self):
+        """Face à Samba 3.0, le client doit accepter SMB1 des deux côtés."""
+        cmd = SmbEnum.build_smbclient_command("10.10.10.10", 445, "native", legacy=True)
+        assert cmd[cmd.index("-m") + 1] == "NT1"
+        assert "--option=client min protocol=NT1" in cmd
+
+    def test_availability_detects_docker_fallback(self, monkeypatch):
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: None)
+        assert SmbEnum.smbclient_availability() == "none"
+        monkeypatch.setattr(
+            enum_smb.shutil, "which",
+            lambda name: "/usr/bin/docker" if name == "docker" else None,
+        )
+        assert SmbEnum.smbclient_availability() == "docker"
+
+
+class TestShareEnumeration:
+    """Comportement de bout en bout, sans réseau : ``subprocess`` est simulé."""
+
+    @staticmethod
+    def _recorder(outputs: list[str]):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            output = outputs[min(len(calls) - 1, len(outputs) - 1)]
+            return subprocess.CompletedProcess(cmd, 0, output, "")
+
+        return fake_run, calls
+
+    def test_null_session_findings_are_published(self, monkeypatch):
+        fake_run, calls = self._recorder([REAL_OUTPUT])
+        monkeypatch.setattr(enum_smb.subprocess, "run", fake_run)
+        monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "native"))
+
+        ctx = ctx_with(Service(host=HOST, port=4445, name="upnotifyp", method="table"))
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._smbclient_shares(ctx, HOST, 4445)
+
+        titles = [f.title for f in ctx.findings]
+        assert any("anonyme" in t for t in titles), titles
+        assert any("non standards" in t for t in titles), titles
+        assert any("version" in t.lower() for t in titles), titles
+        null = next(f for f in ctx.findings if "anonyme" in f.title)
+        assert null.severity == "high"
+        assert null.confidence == "confirmed"
+        assert "print$" in null.evidence and "ADMIN$" in null.evidence
+        assert "-p 4445" in null.evidence, "la preuve doit nommer le port interrogé"
+        assert len(calls) == 1, "une seule tentative quand le protocole est accepté"
+
+    def test_unusual_shares_exclude_administrative_ones(self, monkeypatch):
+        fake_run, _ = self._recorder([REAL_OUTPUT])
+        monkeypatch.setattr(enum_smb.subprocess, "run", fake_run)
+        monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "native"))
+
+        ctx = ctx_with(Service(host=HOST, port=4445))
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._smbclient_shares(ctx, HOST, 4445)
+        unusual = next(f for f in ctx.findings if "non standards" in f.title)
+        assert "tmp" in unusual.detail and "opt" in unusual.detail
+        assert "ADMIN$" not in unusual.detail, "ADMIN$ est un partage administratif normal"
+
+    def test_legacy_fallback_is_attempted_on_negotiation_failure(self, monkeypatch):
+        failure = "lp_load_ex: Max protocol NT1 is less than min protocol SMB2.\n" \
+                  "protocol negotiation failed: NT_STATUS_INVALID_PARAMETER_MIX\n"
+        fake_run, calls = self._recorder([failure, REAL_OUTPUT])
+        monkeypatch.setattr(enum_smb.subprocess, "run", fake_run)
+        monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "native"))
+
+        ctx = ctx_with(Service(host=HOST, port=4445))
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._smbclient_shares(ctx, HOST, 4445)
+
+        assert len(calls) == 2, "un échec de négociation doit déclencher un repli SMB1"
+        assert "-m" not in calls[0], "première tentative en protocole négocié"
+        assert calls[1][calls[1].index("-m") + 1] == "NT1"
+        null = next(f for f in ctx.findings if "anonyme" in f.title)
+        assert "SMB1" in null.evidence, "la preuve doit dire quel dialecte a servi"
+
+    def test_auth_failure_is_not_retried_in_smb1(self, monkeypatch):
+        """Un refus d'authentification n'est pas un échec de protocole."""
+        fake_run, calls = self._recorder([DENIED_OUTPUT])
+        monkeypatch.setattr(enum_smb.subprocess, "run", fake_run)
+        monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "native"))
+
+        ctx = ctx_with(Service(host=HOST, port=4445))
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._smbclient_shares(ctx, HOST, 4445)
+
+        assert len(calls) == 1
+        assert not ctx.findings, "un refus n'est pas une vulnérabilité"
+
+    def test_each_smb_port_is_enumerated_then_merged(self, monkeypatch):
+        """Un serveur peut refuser l'anonyme sur un port et l'accepter sur l'autre.
+
+        Se limiter au premier port découvert rendait le constat dépendant de
+        l'ordre de la recon. Les deux ports sont ici interrogés, et la fusion par
+        cause racine laisse **un** constat dont la preuve couvre les deux ports.
+        """
+        fake_run, calls = self._recorder([REAL_OUTPUT, REAL_OUTPUT])
+        monkeypatch.setattr(enum_smb.subprocess, "run", fake_run)
+        monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "native"))
+
+        ctx = ctx_with(
+            Service(host=HOST, port=4139, name="thrtx", method="table"),
+            Service(host=HOST, port=4445, name="upnotifyp", method="table"),
+        )
+        enum = SmbEnum(stealth=enum_smb.get_profile("normal"))
+        for port in (4139, 4445):
+            enum._smbclient_shares(ctx, HOST, port)
+
+        assert len(calls) == 2, "chaque port SMB doit être interrogé"
+        assert calls[0][calls[0].index("-p") + 1] == "4139"
+        assert calls[1][calls[1].index("-p") + 1] == "4445"
+
+        from core.dedup import dedupe
+
+        dedupe(ctx)
+        null = [f for f in ctx.findings if f.dedup_key == "smb-null-session"]
+        assert len(null) == 1, "même cause racine sur deux ports = un seul constat"
+        assert "-p 4139" in null[0].evidence and "-p 4445" in null[0].evidence, (
+            "la preuve consolidée doit montrer les deux ports"
+        )
+
+    def test_missing_smbclient_is_reported_not_silently_skipped(self, monkeypatch):
+        monkeypatch.setattr(SmbEnum, "smbclient_availability", staticmethod(lambda: "none"))
+        ctx = ctx_with(Service(host=HOST, port=4445))
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._smbclient_shares(ctx, HOST, 4445)
+
+        assert not ctx.findings
+        assert any("smbclient absent" in e["message"] for e in ctx.timeline)
 
 
 class TestPortSelection:
