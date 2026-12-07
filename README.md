@@ -167,6 +167,21 @@ port publié via `host.docker.internal`. Face à Samba 3.0.x, qui ne parle que
 SMB1, un second essai force `NT1` — mais **seulement** si l'échec est un échec
 de négociation, jamais après un refus d'authentification.
 
+Le module lance aussi les scripts nmap `smb-os-discovery`, `smb-enum-shares`,
+`smb-enum-users` et `smb-security-mode`. Ces scripts sont des « hostrule » : ils
+résolvent eux-mêmes leur port et ne regardent, sans indication, que 445 et 139 —
+sur un port haut, ils ne s'exécutent pas et nmap ne signale aucune erreur. Le
+module passe donc `--script-args=smbport=<port>` (une passe par port, l'argument
+étant global au scan). Le XML est lu sans son `<!DOCTYPE>`, et les droits
+anonymes par partage en sont extraits : une écriture anonyme (`tmp` en
+`READ/WRITE`) est un constat `high`, une simple lecture un `medium`.
+
+Limite mesurée sur le lab : à travers le port publié par Docker Desktop,
+`smb-enum-shares` et `smb-security-mode` répondent, mais SAMR et LSA renvoient un
+« fault » MSRPC — donc `smb-enum-users` n'énumère rien par ce chemin, alors que
+les mêmes scripts réussissent quand la cible est jointe directement sur le même
+numéro de port. Le module **journalise** cet échec au lieu d'en faire un constat.
+
 Le healthcheck de DVWA utilise PHP et non `curl` : l'image `vulnerables/web-dvwa`
 ne contient ni `curl` ni `wget`, si bien qu'un healthcheck `curl` échouait
 systématiquement (« not found ») et affichait le conteneur `unhealthy` alors que
@@ -281,12 +296,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 380 tests, aucun accès réseau
+python -m pytest -q                     # 400 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **380 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **400 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 92 % sur `core/`, 84 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -342,6 +357,8 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Session réutilisée après authentification pour tester derrière le login
 - [x] Détection SMB par négociation de protocole (ports non standard)
 - [x] Énumération SMB réelle (partages, session nulle) avec repli conteneurisé
+- [x] Scripts nmap SMB sur port non standard (`smbport`), droits anonymes par partage
+- [x] Healthcheck Docker fiable (test applicatif réel, sans binaire absent)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [ ] Connecteur Nessus/OpenVAS (import de résultats)
 - [ ] Exécution parallèle bornée multi-cibles

@@ -33,6 +33,7 @@ import re
 import shutil
 import socket
 import subprocess
+import xml.etree.ElementTree as ET
 
 from core.context import Context, Finding
 from core.scope import Scope, ScopeViolation, guard
@@ -53,6 +54,16 @@ MAX_UNKNOWN_PROBES = 8
 
 #: Nombre maximal de ports SMB dont on énumère les partages (borne de requêtes).
 MAX_SHARE_PORT_ENUM = 3
+
+#: Nombre maximal de ports SMB sur lesquels on lance les scripts nmap.
+MAX_SCRIPT_PORTS = 2
+
+#: Délai maximal d'une passe de scripts nmap SMB (s).
+NMAP_SCRIPT_TIMEOUT = 300
+
+#: Scripts nmap utilisés. ``smb-enum-users`` et ``smb-os-discovery`` résolvent
+#: eux-mêmes le port via ``smb.get_port()``, qui ne gère 445/139 que par défaut.
+SMB_SCRIPTS = "smb-os-discovery,smb-enum-shares,smb-enum-users,smb-security-mode"
 
 #: Délai d'une sonde de négociation SMB (s).
 PROBE_TIMEOUT = 3.0
@@ -85,6 +96,28 @@ _SHARE_RE = re.compile(r"^[ \t]*(\S+)[ \t]+(Disk|IPC|Printer)[ \t]*(.*)$", re.MU
 
 #: Version du serveur Samba, divulguée dans le commentaire IPC Service.
 _SAMBA_RE = re.compile(r"\(([^()]*Samba[^()]*)\)")
+
+#: Déclaration de DTD d'une sortie XML nmap (toujours présente).
+_DOCTYPE_RE = re.compile(r"<!DOCTYPE[^>]*>", re.IGNORECASE)
+
+#: « DOMAIN\\user (RID: 1000) » dans une sortie smb-enum-users.
+_RID_USER_RE = re.compile(r"([\w.$-]+)\\([\w.$-]+)\s*\(RID:\s*\d+\)")
+
+#: « Domain: X; Users: a, b » (sortie compacte de smb-enum-users).
+_DOMAIN_USERS_RE = re.compile(r"Domain:\s*([^;]+);\s*Users:\s*(.+)")
+
+
+def _user_lines(script: ET.Element) -> list[str]:
+    """Lignes de sortie de ``smb-enum-users``, quel que soit leur emplacement.
+
+    nmap place la forme détaillée (compte suivi de son RID) dans l'attribut
+    ``output`` du script et non dans des enfants ``<elem>`` : en ne lisant que
+    les ``<elem>``, la liste des comptes ressortait vide alors que la sortie
+    les contenait. On concatène donc les deux sources, découpées en lignes.
+    """
+    texts = [script.get("output") or ""]
+    texts.extend(elem.text or "" for elem in script.iter("elem"))
+    return [line for text in texts for line in text.splitlines()]
 
 # Corps de la requête SMB_COM_NEGOTIATE (dialecte NT LM 0.12).
 _SMB1_BODY = (
@@ -186,14 +219,9 @@ class SmbEnum(Module):
                     ctx.log(self.name, f"SMB {host}:{port} hors périmètre, ignoré.")
                     continue
             self.stealth.sleep()
-            if any(port in SMB_PORTS for port in ports):
-                self._nmap_smb(ctx, host, ports)
-            else:
-                ctx.log(
-                    self.name,
-                    f"SMB sur port non standard {ports} : scripts nmap non applicables "
-                    "(nmap les restreint à 139/445), smbclient utilisé si présent.",
-                )
+            # Les scripts nmap SMB fonctionnent aussi sur un port haut, à condition
+            # de leur indiquer où chercher (``--script-args smbport=N``).
+            self._nmap_smb(ctx, host, ports)
             # On énumère **chaque** port SMB : un serveur peut refuser la session
             # anonyme sur l'un et l'accepter sur l'autre. Se limiter au premier
             # port rendait le constat dépendant de l'ordre de découverte.
@@ -291,55 +319,266 @@ class SmbEnum(Module):
         ))
 
     # ------------------------------------------------------------------ #
+    # Scripts nmap SMB (y compris sur un port non standard)
+    # ------------------------------------------------------------------ #
     def _nmap_smb(self, ctx: Context, host: str, ports: list[int]) -> None:
+        """Lance les scripts SMB de nmap, **un port à la fois**.
+
+        ``smb-enum-users``, ``smb-os-discovery`` et ``smb-security-mode`` sont des
+        scripts « hostrule » : ils résolvent eux-mêmes leur port via
+        ``smb.get_port()``, qui ne considère que 445/139 — *sauf* si l'argument
+        ``smbport`` est fourni (cf. ``nselib/smb.lua``). Sans lui, un SMB publié
+        sur un port haut est purement invisible : les scripts ne s'exécutent pas
+        et nmap ne signale aucune erreur. L'argument étant global au scan, il faut
+        une passe par port.
+        """
         if not shutil.which("nmap"):
             ctx.log(self.name, "nmap introuvable, scripts SMB ignorés.")
             return
-        scripts = "smb-os-discovery,smb-enum-shares,smb-enum-users,smb-security-mode"
-        port_arg = ",".join(str(port) for port in sorted(ports))
-        cmd = ["nmap", "-p", port_arg, f"--script={scripts}",
-               f"-T{self.stealth.nmap_timing}", "-Pn", host]
+        for port in ports[:MAX_SCRIPT_PORTS]:
+            self._nmap_smb_port(ctx, host, port)
+
+    def _nmap_smb_port(self, ctx: Context, host: str, port: int) -> None:
+        cmd = [
+            "nmap", "-p", str(port), f"--script={SMB_SCRIPTS}",
+            f"--script-args=smbport={port}",
+            f"-T{self.stealth.nmap_timing}", "-Pn", "-oX", "-", host,
+        ]
         ctx.log(self.name, f"nmap SMB : {' '.join(cmd)}")
         try:
             # stdin explicite : sans lui, Windows échoue (WinError 6) quand le
             # parent n'a pas de descripteur 0 valide (mission pipée, service, GUI).
             res = subprocess.run(cmd, check=False, capture_output=True, text=True,
-                                 timeout=300, stdin=subprocess.DEVNULL)
+                                 timeout=NMAP_SCRIPT_TIMEOUT, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
-            ctx.log(self.name, f"Timeout nmap SMB sur {host}")
+            ctx.log(self.name, f"Timeout des scripts nmap SMB sur {host}:{port}")
             return
-        out = res.stdout or ""
-        self._parse_nmap_smb(ctx, host, out)
+        scripts = self.parse_nmap_scripts(res.stdout or "")
+        if not scripts:
+            ctx.log(self.name, f"Scripts nmap SMB : aucun résultat sur {host}:{port}.")
+            return
+        self._report_nmap_scripts(ctx, host, port, scripts)
 
-    def _parse_nmap_smb(self, ctx: Context, host: str, out: str) -> None:
-        # OS Windows détecté
-        m = re.search(r"OS:\s*(.+)", out)
-        if m:
-            ctx.add_finding(Finding(
-                host=host, title="OS détecté via SMB",
-                severity="info", detail=m.group(1).strip(),
-                evidence="nmap smb-os-discovery", source_module=self.name,
-                attack_refs=["T1018"],
-            ))
-        # Partages énumérés
-        shares = re.findall(r"\\\\[^\\]+\\([^\s:]+)", out)
-        shares = sorted(set(shares))
-        if shares:
-            ctx.add_finding(Finding(
-                host=host, title=f"Partages SMB énumérés ({len(shares)})",
-                severity="medium", detail="Partages : " + ", ".join(shares),
-                evidence="nmap smb-enum-shares", source_module=self.name,
-                attack_refs=["T1135"],
-                remediation="Restreindre l'accès aux partages, désactiver les sessions null, "
-                            "appliquer le principe du moindre privilège.",
-            ))
-        # Signing désactivé = classique en AD
-        if re.search(r"message_signing:\s*disabled", out, re.IGNORECASE):
+    @staticmethod
+    def parse_nmap_scripts(xml_text: str) -> dict[str, ET.Element]:
+        """Extrait les éléments ``<script>`` SMB d'une sortie XML nmap.
+
+        nmap écrit toujours ``<!DOCTYPE nmaprun>`` : on le retire avant de confier
+        le document au parseur, qui refuse ainsi toute entité externe.
+        """
+        raw = _DOCTYPE_RE.sub("", xml_text or "")
+        if not raw.strip():
+            return {}
+        try:
+            root = ET.fromstring(raw)  # noqa: S314 — DTD neutralisée ci-dessus
+        except ET.ParseError:
+            return {}
+        found: dict[str, ET.Element] = {}
+        for script in root.iter("script"):
+            name = script.get("id") or ""
+            if name.startswith("smb-"):
+                found[name] = script
+        return found
+
+    @staticmethod
+    def parse_share_permissions(script: ET.Element) -> list[dict[str, str]]:
+        """Lit les droits anonymes par partage dans ``smb-enum-shares``.
+
+        nmap rend une ``<table key="\\\\hote\\partage">`` par partage, avec un
+        ``<elem key="Anonymous access">`` qui vaut ``<none>``, ``READ`` ou
+        ``READ/WRITE``. C'est cette information — et non la seule liste des
+        partages — qui distingue une simple visibilité d'un droit réel.
+        """
+        shares: list[dict[str, str]] = []
+        for table in script.findall("table"):
+            key = table.get("key") or ""
+            name = key.rsplit("\\", 1)[-1] if "\\" in key else key
+            info = {
+                (elem.get("key") or ""): (elem.text or "").strip()
+                for elem in table.findall("elem")
+            }
+            shares.append({
+                "name": name,
+                "type": info.get("Type", ""),
+                "access": info.get("Anonymous access", ""),
+            })
+        return shares
+
+    @staticmethod
+    def parse_nmap_users(script: ET.Element) -> list[str]:
+        """Comptes rendus par ``smb-enum-users`` (vide si l'énumération échoue)."""
+        users: list[str] = []
+        output = script.get("output") or ""
+        # Forme détaillée : « DOMAIN\user (RID: 1000) ».
+        # nmap place cette forme dans l'attribut ``output`` (et non dans des
+        # enfants ``<elem>``) pour ce script : se limiter aux ``<elem>`` rendait
+        # la liste vide alors que la sortie contenait bien les comptes.
+        for text in _user_lines(script):
+            found = _RID_USER_RE.search(text)
+            if found:
+                users.append(f"{found.group(1)}\\{found.group(2)}")
+        # Forme compacte : « Domain: X; Users: a, b ».
+        for line in output.splitlines():
+            found = _DOMAIN_USERS_RE.search(line)
+            if found:
+                for name in found.group(2).split(","):
+                    candidate = name.strip()
+                    if candidate:
+                        users.append(f"{found.group(1)}\\{candidate}")
+        return sorted(dict.fromkeys(users))
+
+    def _report_nmap_scripts(self, ctx: Context, host: str, port: int,
+                             scripts: dict[str, ET.Element]) -> None:
+        """Transforme les résultats des scripts en constats, sans extrapoler."""
+        for name, script in scripts.items():
+            output = script.get("output") or ""
+            if output.lstrip().upper().startswith("ERROR"):
+                # Un échec de script n'est pas un défaut de la cible : on le
+                # journalise pour rester honnête sur ce qui n'a pas été obtenu.
+                ctx.log(
+                    self.name,
+                    f"{name} sur {host}:{port} : {output.strip()[:200]}",
+                )
+
+        shares_script = scripts.get("smb-enum-shares")
+        if shares_script is not None:
+            shares = self.parse_share_permissions(shares_script)
+            # Un partage IPC (canal nommé) accepte légitimement l'anonyme : seul
+            # un partage disque donne la main sur des fichiers.
+            disks = [s for s in shares if "IPC" not in s["type"].upper()]
+            writable = [s for s in disks if "WRITE" in s["access"].upper()]
+            readable = [
+                s for s in disks
+                if "READ" in s["access"].upper() and s not in writable
+            ]
+            command = f"nmap -p {port} --script smb-enum-shares --script-args=smbport={port}"
+            details = [
+                f"\\\\{host}\\{s['name']} ({s['type'] or 'type inconnu'}) -> "
+                f"Anonymous access: {s['access']}"
+                for s in (writable + readable)
+            ]
+            evidence = " | ".join([command, *details])
+            if writable:
+                names = ", ".join(s["name"] for s in writable)
+                ctx.add_finding(Finding(
+                    host=host,
+                    title=f"Écriture anonyme sur un partage SMB ({names})",
+                    severity="high",
+                    detail=(
+                        f"Le serveur SMB accorde un accès anonyme en **lecture/écriture** "
+                        f"sur {names}. Un attaquant du réseau peut y déposer des fichiers "
+                        "(charge utile, page web, tâche planifiée) sans aucun identifiant, "
+                        "ce qui sert de tremplin pour une exécution de code ou une "
+                        "exfiltration de données."
+                    ),
+                    evidence=evidence,
+                    source_module=self.name,
+                    confidence="confirmed",
+                    attack_refs=["T1135", "T1105"],
+                    dedup_key="smb-anon-write",
+                    remediation=(
+                        "Retirer le droit d'écriture au compte invité (« write list » vide, "
+                        "« read only = yes » côté Samba), désactiver l'accès anonyme et "
+                        "restreindre SMB au réseau d'administration (CIS Control 4, "
+                        "ANSSI — Guide d'hygiène, mesure 11)."
+                    ),
+                    steps=[
+                        f"nmap -p {port} --script smb-enum-shares "
+                        f"--script-args=smbport={port} {host}",
+                        "Constater « Anonymous access: READ/WRITE » sur le partage",
+                        "Après correctif : « Anonymous access: <none> »",
+                    ],
+                ))
+            if readable:
+                names = ", ".join(s["name"] for s in readable)
+                ctx.add_finding(Finding(
+                    host=host,
+                    title=f"Lecture anonyme d'un partage SMB ({names})",
+                    severity="medium",
+                    detail=(
+                        f"Le serveur accorde un accès anonyme en lecture sur {names}. "
+                        "Le contenu des fichiers devient consultable sans identifiant."
+                    ),
+                    evidence=evidence,
+                    source_module=self.name,
+                    confidence="confirmed",
+                    attack_refs=["T1135"],
+                    dedup_key="smb-anon-read",
+                    remediation=(
+                        "Exiger une authentification pour tout partage de fichiers et "
+                        "appliquer le moindre privilège par groupe."
+                    ),
+                ))
+
+        users_script = scripts.get("smb-enum-users")
+        if users_script is not None:
+            users = self.parse_nmap_users(users_script)
+            if users:
+                ctx.add_finding(Finding(
+                    host=host,
+                    title=f"Comptes SMB énumérés sans authentification ({len(users)})",
+                    severity="high",
+                    detail=(
+                        "Les comptes locaux ou de domaine ont pu être listés sans "
+                        f"identifiant : {', '.join(users[:12])}"
+                        + ("…" if len(users) > 12 else "")
+                        + ". Cette liste alimente directement une attaque par mot de "
+                        "passe ou par pulvérisation."
+                    ),
+                    evidence=f"nmap -p {port} --script smb-enum-users "
+                             f"--script-args=smbport={port} | {', '.join(users[:12])}",
+                    source_module=self.name,
+                    confidence="confirmed",
+                    attack_refs=["T1087", "T1135"],
+                    dedup_key="smb-users-enumerated",
+                    remediation=(
+                        "Interdire l'énumération anonyme (RestrictAnonymous, "
+                        "« restrict anonymous = 2 » côté Samba) et limiter les partages "
+                        "aux utilisateurs authentifiés."
+                    ),
+                    steps=[
+                        f"nmap -p {port} --script smb-enum-users "
+                        f"--script-args=smbport={port} {host}",
+                        "Constater la liste des comptes",
+                    ],
+                ))
+
+        os_script = scripts.get("smb-os-discovery")
+        if os_script is not None:
+            output = os_script.get("output") or ""
+            match = re.search(r"OS:\s*(.+)", output)
+            if match:
+                details = [f"OS: {match.group(1).strip()}"]
+                for label in ("Computer name", "Domain name", "Workgroup", "NetBIOS computer name"):
+                    found = re.search(rf"{label}:\s*(.+)", output)
+                    if found:
+                        details.append(f"{label}: {found.group(1).strip()}")
+                ctx.add_finding(Finding(
+                    host=host, title="Système divulgué par SMB",
+                    severity="low", detail=" | ".join(details),
+                    evidence=f"nmap -p {port} --script smb-os-discovery "
+                             f"--script-args=smbport={port}",
+                    source_module=self.name, confidence="firm",
+                    attack_refs=["T1018", "T1592"],
+                    dedup_key="smb-os-disclosure",
+                    remediation=(
+                        "Limiter la divulgation d'informations système via SMB et "
+                        "restreindre le service au réseau d'administration."
+                    ),
+                ))
+
+        if re.search(r"message_signing:\s*disabled",
+                     scripts.get("smb-security-mode").get("output", "")
+                     if "smb-security-mode" in scripts else "", re.IGNORECASE):
             ctx.add_finding(Finding(
                 host=host, title="Signature SMB désactivée",
                 severity="medium",
                 detail="La signature SMB est désactivée — expose à des attaques de relais.",
-                evidence="nmap smb-security-mode", source_module=self.name,
+                evidence=f"nmap -p {port} --script smb-security-mode "
+                         f"--script-args=smbport={port}",
+                source_module=self.name, confidence="confirmed",
+                attack_refs=["T1557"],
+                dedup_key="smb-signing-disabled",
                 remediation="Activer et imposer la signature SMB (SMB signing) sur les hôtes et le domaine.",
             ))
 
