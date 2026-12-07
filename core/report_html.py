@@ -32,6 +32,7 @@ from core.reporting import (
     decision_paragraphs,
     ensure_analysis,
     executive_paragraphs,
+    finding_cvss_text,
     hypothesis_rows,
     path_rows,
     remediation_rows,
@@ -94,18 +95,20 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
     if rows:
         h.append(f"<p><b>Score global : {score}/100 — {escape(label)}</b></p>")
         h.append("<table><tr><th>Cible</th><th>Score</th><th>Niveau</th>"
-                 "<th>Potentiel</th><th>Constats</th><th>CVSS max (est.)</th></tr>")
+                 "<th>Potentiel</th><th>Constats</th><th>CVSS max</th></tr>")
         for row in rows:
+            mark = "" if row["max_cvss_real"] else " *"
             h.append(
                 f"<tr><td><code>{escape(row['host'])}</code></td>"
                 f"<td>{row['score']:.0f}</td><td>{escape(row['label'])}</td>"
                 f"<td>{row['potential']:.0f}</td>"
                 f"<td>{row['findings']} ({row['critical']}/{row['high']})</td>"
-                f"<td>{row['max_cvss']:.1f}</td></tr>"
+                f"<td>{row['max_cvss']:.1f}{mark}</td></tr>"
             )
         h.append("</table>")
-        h.append("<p class='muted'>CVSS max estimé : milieu de l'intervalle de la sévérité, "
-                 "faute de score CVSS d'éditeur.</p>")
+        if any(not row["max_cvss_real"] for row in rows):
+            h.append("<p class='muted'>CVSS marqué d'un astérisque : score estimé au milieu de "
+                     "l'intervalle de la sévérité (aucun vecteur d'éditeur ni score NVD).</p>")
     else:
         h.append("<p class='muted'>Aucune cible évaluée.</p>")
 
@@ -159,6 +162,7 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
                  f"Confiance : {escape(CONF_LABEL.get(f.confidence, f.confidence))}</div>")
         if detail:
             h.append(f"<div>{escape(detail)}</div>")
+        h.append(f"<div class='muted'>CVSS : {escape(finding_cvss_text(f))}</div>")
         evidence = _finding_evidence(f)
         if evidence:
             h.append(f"<div class='muted'>Preuve : {escape(evidence)}</div>")

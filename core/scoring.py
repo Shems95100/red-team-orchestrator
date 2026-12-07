@@ -31,9 +31,27 @@ from typing import Any
 from core.context import Context
 from core.reasoning import ReasoningResult, exposure_factor
 
-#: Conversion sévérité → intervalle CVSS (utilisée seulement si le finding n'a
-#: pas de score CVSS explicite ; on prend le milieu de l'intervalle).
+#: Conversion sévérité → intervalle CVSS. Sert uniquement de **repli** quand le
+#: finding ne porte pas de score CVSS réel : on prend alors le milieu de
+#: l'intervalle de sévérité, ce que le rapport signale explicitement par « est. ».
 SEVERITY_CVSS = {"critical": 9.5, "high": 8.0, "medium": 5.5, "low": 3.0, "info": 0.5}
+
+
+def finding_cvss(finding: Any) -> tuple[float, bool]:
+    """Score CVSS d'un finding et son origine.
+
+    Renvoie ``(score, est_reel)``. ``est_reel`` vaut ``True`` quand le score
+    provient d'un vecteur CVSS 3.1, de la NVD ou d'un bulletin éditeur ; il vaut
+    ``False`` quand on a dû estimer le score depuis l'intervalle de sévérité.
+    Cette distinction est la seule façon honnête d'afficher un CVSS : mélanger
+    une valeur mesurée et une valeur estimée dans la même colonne serait trompeur.
+    """
+    raw = getattr(finding, "cvss", None)
+    if isinstance(raw, (int, float)) and 0.0 < float(raw) <= 10.0:
+        return float(raw), True
+    severity = (getattr(finding, "severity", "") or "info").lower()
+    return SEVERITY_CVSS.get(severity, 0.5), False
+
 
 #: Fiabilité de la preuve : un finding « scanner » ne pèse pas comme un PoC.
 CONFIDENCE_FACTOR = {"confirmed": 1.0, "firm": 0.8, "tentative": 0.45, "scanner": 0.3}
@@ -67,6 +85,8 @@ class HostRisk:
     critical: int = 0
     high: int = 0
     max_cvss: float = 0.0
+    #: ``True`` si le CVSS max provient d'une source réelle (vecteur/NVD).
+    max_cvss_real: bool = False
     contributions: list[Contribution] = field(default_factory=list)
 
     @property
@@ -89,6 +109,7 @@ class HostRisk:
             "critical": self.critical,
             "high": self.high,
             "max_cvss": round(self.max_cvss, 1),
+            "max_cvss_real": self.max_cvss_real,
             "contributions": [c.as_dict() for c in self.contributions],
         }
 
@@ -142,6 +163,17 @@ def _asset_factor(ctx: Context, host: str) -> float:
     return max(values) if values else 1.0
 
 
+def _max_cvss(findings: list[Any]) -> tuple[float, bool]:
+    """CVSS le plus élevé d'un lot de findings, et l'origine de cette valeur."""
+    best: tuple[float, bool] = (0.0, False)
+    for finding in findings:
+        score, real = finding_cvss(finding)
+        # À score égal, une valeur réelle prime sur une estimation.
+        if score > best[0] or (score == best[0] and real and not best[1]):
+            best = (score, real)
+    return best
+
+
 def assess(ctx: Context, reasoning: ReasoningResult | None = None) -> RiskAssessment:
     """Calcule le risque par hôte puis le risque global.
 
@@ -163,10 +195,11 @@ def assess(ctx: Context, reasoning: ReasoningResult | None = None) -> RiskAssess
 
         for finding in findings:
             severity = (finding.severity or "info").lower()
-            cvss = SEVERITY_CVSS.get(severity, 0.5)
+            cvss, real = finding_cvss(finding)
             risk = min(1.0, (cvss / 10.0) * _confidence(finding) * exposure * asset)
             survival *= (1 - risk)
-            contributions.append(Contribution(f"{severity} · {finding.title[:70]}", risk))
+            suffix = "" if real else " (CVSS est.)"
+            contributions.append(Contribution(f"{severity} · {finding.title[:70]}{suffix}", risk))
 
         score = (1 - survival) * 100
 
@@ -193,7 +226,8 @@ def assess(ctx: Context, reasoning: ReasoningResult | None = None) -> RiskAssess
             findings=len(findings),
             critical=sum(1 for f in findings if (f.severity or "").lower() == "critical"),
             high=sum(1 for f in findings if (f.severity or "").lower() == "high"),
-            max_cvss=max([SEVERITY_CVSS.get((f.severity or "info").lower(), 0.0) for f in findings], default=0.0),
+            max_cvss=_max_cvss(findings)[0],
+            max_cvss_real=_max_cvss(findings)[1],
             contributions=sorted(contributions, key=lambda c: c.weight, reverse=True)[:6],
         ))
 
@@ -212,6 +246,9 @@ def assess(ctx: Context, reasoning: ReasoningResult | None = None) -> RiskAssess
             "confidence": CONFIDENCE_FACTOR,
             "exposure": {h.host: h.exposure for h in host_risks},
             "severity_cvss": SEVERITY_CVSS,
+            "cvss_source": {
+                h.host: ("mesure" if h.max_cvss_real else "estime") for h in host_risks
+            },
         },
     )
 
@@ -224,5 +261,6 @@ __all__ = [
     "HostRisk",
     "RiskAssessment",
     "assess",
+    "finding_cvss",
     "label_for",
 ]

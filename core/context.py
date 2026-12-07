@@ -56,6 +56,10 @@ class Finding:
     confidence: str = "tentative"
     # Étapes de reproduction (item 7 : un finding sérieux est reproductible)
     steps: list[str] = field(default_factory=list)
+    # Score CVSS 3.1 réel (vecteur d'éditeur, NVD ou calcul local). ``None`` =
+    # inconnu : le scoring retombera alors sur une estimation par intervalle de
+    # sévérité, explicitement marquée comme telle dans le rapport.
+    cvss: float | None = None
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

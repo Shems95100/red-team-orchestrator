@@ -705,6 +705,7 @@ def attach_finding(ctx: Context, hypothesis: Hypothesis, *, severity: str | None
         evidence=redact_text(f"{hypothesis.service_key} | {observed}"),
         source_module="ai-planner",
         cve=hypothesis.cve,
+        cvss=hypothesis.cvss if hypothesis.cvss > 0 else None,
         attack_refs=list(hypothesis.template.mitre),
         remediation=hypothesis.template.remediation,
         confidence="confirmed" if hypothesis.status == "confirmed" else "firm",

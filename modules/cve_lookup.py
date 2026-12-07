@@ -129,6 +129,8 @@ class CveLookup(Module):
                     evidence=f"Service {svc.name} sur {svc.host}:{svc.port}",
                     source_module=self.name,
                     cve=cve_id,
+                    # Score CVSS officiel de la NVD : c'est une mesure, pas une estimation.
+                    cvss=score if score > 0 else None,
                     # Un match NVD par mot-clé est une PISTE, pas une preuve d'exploitabilité.
                     confidence="scanner",
                     attack_refs=["T1190"],  # Exploit Public-Facing Application

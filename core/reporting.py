@@ -36,7 +36,7 @@ from core.redact import redact_finding_fields, redact_text
 from core.remediation import RemediationPlan
 from core.remediation import build as build_remediation
 from core.scope import Scope
-from core.scoring import RiskAssessment, assess
+from core.scoring import RiskAssessment, assess, finding_cvss
 
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SEV_LABEL = {
@@ -232,6 +232,7 @@ def risk_rows(ctx: Context) -> list[dict[str, Any]]:
             "critical": host.critical,
             "high": host.high,
             "max_cvss": round(host.max_cvss, 1),
+            "max_cvss_real": bool(getattr(host, "max_cvss_real", False)),
         }
         for host in assessment.hosts
     ]
@@ -372,6 +373,18 @@ def _finding_steps(finding: Finding) -> list[str]:
     return [redact_text(step) for step in finding.steps]
 
 
+def finding_cvss_text(finding: Finding) -> str:
+    """CVSS d'un finding, avec l'origine du chiffre.
+
+    Un score issu d'un vecteur CVSS 3.1 ou de la NVD est une **mesure** ; un
+    score déduit de l'intervalle de sévérité est une **estimation**. Les deux ne
+    doivent jamais s'afficher de la même façon, sinon le rapport laisse croire à
+    une précision qu'il n'a pas.
+    """
+    score, real = finding_cvss(finding)
+    return f"{score:.1f} (mesuré)" if real else f"{score:.1f} (estimé)"
+
+
 # --------------------------------------------------------------------------- #
 # Sections Markdown
 # --------------------------------------------------------------------------- #
@@ -389,17 +402,21 @@ def _risk_overview(ctx: Context) -> list[str]:
         f"{assessment.label}.**"
     )
     lines.append("")
-    lines.append("| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max (est.) |")
+    lines.append("| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max |")
     lines.append("|---|---:|---|---:|---|---:|")
     for row in rows:
+        mark = "" if row["max_cvss_real"] else " *"
         lines.append(
             f"| `{row['host']}` | {row['score']:.0f} | {row['label']} | "
             f"{row['potential']:.0f} | {row['findings']} ({row['critical']}/{row['high']}) | "
-            f"{row['max_cvss']:.1f} |"
+            f"{row['max_cvss']:.1f}{mark} |"
         )
     lines.append("")
-    lines.append("*CVSS max estimé : milieu de l'intervalle de la sévérité, faute de score CVSS "
-                 "d'éditeur ; à remplacer par le score de l'avis lors de la revue.*")
+    if any(not row["max_cvss_real"] for row in rows):
+        lines.append("*CVSS marqué d'un astérisque : score estimé au milieu de l'intervalle de la "
+                     "sévérité, faute de vecteur CVSS d'éditeur ou de score NVD. Les valeurs sans "
+                     "astérisque proviennent d'un vecteur CVSS 3.1 ou de la NVD.*")
+        lines.append("")
     lines.append("")
     if assessment.method:
         lines.append(f"*Méthode : {assessment.method}*")
@@ -664,6 +681,7 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         if detail:
             lines.append(f"- Détail : {detail}")
         lines.append(f"- Confiance : **{CONF_LABEL.get(f.confidence, f.confidence)}**")
+        lines.append(f"- CVSS : {finding_cvss_text(f)}")
         if f.attack_refs:
             lines.append("- MITRE ATT&CK : " + " ; ".join(describe(t) for t in f.attack_refs))
         steps = _finding_steps(f)
@@ -785,6 +803,7 @@ def _finding_json(finding: Finding) -> dict:
         "host": finding.host, "title": title, "severity": finding.severity,
         "confidence": finding.confidence, "steps": _finding_steps(finding),
         "detail": detail, "evidence": _finding_evidence(finding), "cve": finding.cve,
+        "cvss": finding.cvss, "cvss_estimated": finding.cvss is None,
         "attack_refs": finding.attack_refs, "remediation": remediation,
         "source_module": finding.source_module, "timestamp": finding.timestamp,
     }
@@ -798,6 +817,7 @@ __all__ = [
     "decision_paragraphs",
     "ensure_analysis",
     "executive_paragraphs",
+    "finding_cvss_text",
     "generate",
     "generate_json",
     "hypothesis_rows",

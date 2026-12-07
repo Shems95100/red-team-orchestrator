@@ -31,6 +31,7 @@ from core.reporting import (
     _risk_score,
     ensure_analysis,
     executive_paragraphs,
+    finding_cvss_text,
     path_rows,
     remediation_rows,
     risk_rows,
@@ -96,17 +97,22 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
     if rows:
         pdf.set_font("Helvetica", "B", 10)
         _row(pdf, [(50, "Cible"), (18, "Score"), (30, "Niveau"),
-                   (22, "Potentiel"), (30, "Constats"), (20, "CVSS est.")])
+                   (22, "Potentiel"), (30, "Constats"), (20, "CVSS max")])
         pdf.set_font("Helvetica", "", 9)
         for row in rows:
+            mark = "" if row["max_cvss_real"] else " *"
             _row(pdf, [
                 (50, str(row["host"])[:30]),
                 (18, f"{row['score']:.0f}/100"),
                 (30, str(row["label"])),
                 (22, f"{row['potential']:.0f}"),
                 (30, f"{row['findings']} ({row['critical']}/{row['high']})"),
-                (20, f"{row['max_cvss']:.1f}"),
+                (20, f"{row['max_cvss']:.1f}{mark}"),
             ])
+        if any(not row["max_cvss_real"] for row in rows):
+            pdf.set_font("Helvetica", "I", 8)
+            _mc(pdf, 4, _latin1("* CVSS estime au milieu de l'intervalle de severite "
+                               "(aucun vecteur editeur ni score NVD)."))
         pdf.ln(2)
     pdf.set_font("Helvetica", "B", 11)
     _mc(pdf, 6, _latin1(f"Score global de la mission : {score}/100 ({label})"))
@@ -152,6 +158,7 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
         _mc(pdf, 5, _latin1(f"Hote : {f.host}  |  Confiance : {CONF_LABEL.get(f.confidence, f.confidence)}"))
         if detail:
             _mc(pdf, 5, _latin1(f"Detail : {detail}"))
+        _mc(pdf, 5, _latin1(f"CVSS : {finding_cvss_text(f)}"))
         evidence = _finding_evidence(f)
         if evidence:
             _mc(pdf, 5, _latin1(f"Preuve : {evidence}"))
