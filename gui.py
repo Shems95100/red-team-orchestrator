@@ -58,7 +58,7 @@ class RedTeamLauncherGUI:
         notebook.add(logs_tab, text="Logs")
 
         self.scope_var = tk.StringVar(value="scope.yaml")
-        self.targets_var = tk.StringVar(value="192.168.56.101")
+        self.targets_var = tk.StringVar(value="")
         self.report_var = tk.StringVar(value="rapport.md")
         self.nvd_key_var = tk.StringVar(value="")
         self.stealth_var = tk.StringVar(value="quiet")
@@ -69,7 +69,9 @@ class RedTeamLauncherGUI:
         self.allow_data_access = tk.BooleanVar(value=False)
         self.allow_service_shutdown = tk.BooleanVar(value=False)
         self.allow_web_shutdown = tk.BooleanVar(value=False)
-        self.require_evidence = tk.BooleanVar(value=False)
+        # Preuve exigée par défaut : l'exploitation ne part pas d'une simple
+        # hypothèse, l'opérateur doit décocher explicitement pour déroger.
+        self.require_evidence = tk.BooleanVar(value=True)
         self.dry_run = tk.BooleanVar(value=False)
         self.verbose = tk.BooleanVar(value=False)
 
@@ -96,7 +98,7 @@ class RedTeamLauncherGUI:
         self._build_field(mission_tab, "Scope file", self.scope_var, browse=True)
         self._build_field(mission_tab, "Targets", self.targets_var)
         self._build_field(mission_tab, "Report file", self.report_var, browse=True, save=True)
-        self._build_field(mission_tab, "NVD key (optionnel)", self.nvd_key_var)
+        self._build_field(mission_tab, "NVD key (env, non journalisée)", self.nvd_key_var)
 
         row1 = ttk.Frame(mission_tab)
         row1.pack(fill="x", pady=6)
@@ -186,7 +188,7 @@ class RedTeamLauncherGUI:
             self.demo_mode.set(True)
             self.allow_exploit.set(True)
             self.severity_var.set("low")
-            self.require_evidence.set(False)
+            self.require_evidence.set(True)
             self.targets_var.set("192.168.56.101,192.168.56.120")
             self._refresh_dashboard()
             self._append_log("[PRESET] Web focus mission armed.\n")
@@ -196,7 +198,7 @@ class RedTeamLauncherGUI:
             self.demo_mode.set(True)
             self.allow_exploit.set(True)
             self.severity_var.set("medium")
-            self.require_evidence.set(False)
+            self.require_evidence.set(True)
             self.targets_var.set("192.168.56.10,192.168.56.11")
             self._refresh_dashboard()
             self._append_log("[PRESET] Active Directory focus mission armed.\n")
@@ -228,9 +230,6 @@ class RedTeamLauncherGUI:
         report = self.report_var.get().strip() or "rapport.md"
         command.extend(["--report", report])
         command.extend(["--stealth", self.stealth_var.get().strip()])
-
-        if self.nvd_key_var.get().strip():
-            command.extend(["--nvd-key", self.nvd_key_var.get().strip()])
 
         if demo or self.demo_mode.get():
             command.append("--demo")
@@ -277,7 +276,7 @@ class RedTeamLauncherGUI:
                 if os.name == "nt":
                     os.startfile(str(candidate))
                 else:
-                    os.system(f"xdg-open '{candidate}'")
+                    subprocess.run(["xdg-open", str(candidate)], check=False)
             except Exception as exc:
                 messagebox.showerror("Erreur", f"Impossible d'ouvrir le rapport : {exc}")
         else:
@@ -303,7 +302,15 @@ class RedTeamLauncherGUI:
         self._append_log(f"\n[CMD] {' '.join(command)}\n")
 
         try:
-            self.proc = subprocess.Popen(command, cwd=str(ROOT_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            # La clé NVD passe par l'environnement du processus fils : elle
+            # n'apparaît ni dans la ligne de commande ni dans les logs de la GUI.
+            env = dict(os.environ)
+            nvd_key = self.nvd_key_var.get().strip()
+            if nvd_key:
+                env["RTO_NVD_API_KEY"] = nvd_key
+            self.proc = subprocess.Popen(command, cwd=str(ROOT_DIR), env=env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, bufsize=1)
             self._stream_output(self.proc)
         except Exception as exc:
             self._append_log(f"[ERROR] {exc}\n")
