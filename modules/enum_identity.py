@@ -52,7 +52,8 @@ class IdentityEnum(Module):
         }
 
         for host in sorted(targets):
-            guard(scope, host)
+            for port in sorted({svc.port for svc in ctx.all_services() if svc.host == host}):
+                guard(scope, host, port=port)
             self.stealth.sleep()
 
             svc_ports = sorted({svc.port for svc in ctx.all_services() if svc.host == host})
@@ -63,9 +64,9 @@ class IdentityEnum(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Chemin d’accès privilégié potentiel détecté",
-                        severity="critical",
-                        confidence="firm",
+                        title="Hypothèse de chemin d’accès privilégié (annuaire + administration)",
+                        severity="medium",
+                        confidence="tentative",  # corrélation de ports ≠ chemin prouvé
                         detail=(
                             "La cible expose simultanément des services d’authentification / annuaire et des surfaces "
                             "d’administration Windows. Cela suggère un chemin plausible vers des privilèges élevés "
@@ -90,9 +91,9 @@ class IdentityEnum(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Surface SMB / partages d’administration potentiellement sensible",
-                        severity="high",
-                        confidence="firm",
+                        title="Surface SMB / partages d’administration à qualifier",
+                        severity="low",
+                        confidence="tentative",  # SMB ouvert n'est pas un partage admin
                         detail=(
                             "La présence de SMB/NetBIOS sur une cible AD ou Windows est souvent associée à des partages "
                             "administratifs, à des comptes ou à des chemins de délégation de privilèges."

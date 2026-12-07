@@ -7,22 +7,33 @@ On interroge l'API publique NVD du NIST au moment du scan avec le produit + la
 version détectés, et on récupère les CVE connues, triées par score CVSS.
 
 API NVD 2.0 : https://services.nvd.nist.gov/rest/json/cves/2.0
-Sans clé API : ~5 requêtes / 30s. Avec clé (gratuite) : bien plus.
-On met donc un petit délai entre les requêtes pour rester poli.
+Sans clé API : ~5 requêtes / 30 s. Avec clé (gratuite) : bien plus.
+
+Points durs traités ici :
+
+* **429 / 5xx / coupures réseau** : recul exponentiel borné, puis disjoncteur —
+  on ne martèle pas un service public et on ne bloque pas la mission ;
+* **clé API** : elle vient de la configuration (``RTO_NVD_API_KEY``), plus d'un
+  argument en clair sur la ligne de commande ;
+* **une CVE NVD n'est pas une preuve d'exploitabilité** : le finding est marqué
+  ``confidence="scanner"`` et l'impact est présenté comme *théorique*.
 """
 
 from __future__ import annotations
 
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.config import Settings
 from core.context import Context, Finding, Service
 from core.scope import Scope
 from modules.base import Module
 
-NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+#: Nombre d'échecs consécutifs avant d'arrêter les requêtes NVD de la mission.
+MAX_CONSECUTIVE_FAILURES = 2
 
 
 def _cvss_severity(score: float) -> str:
@@ -42,10 +53,21 @@ class CveLookup(Module):
     phase = "vuln"
     attack_refs = ["T1595.002"]  # Vulnerability Scanning
 
-    def __init__(self, api_key: str | None = None, max_per_service: int = 5, delay: float = 6.0):
-        self.api_key = api_key
-        self.max_per_service = max_per_service
-        self.delay = delay  # secondes entre requêtes (respect du rate-limit NVD)
+    def __init__(
+        self,
+        api_key: str | None = None,
+        max_per_service: int = 5,
+        delay: float | None = None,
+        *,
+        settings: Settings | None = None,
+    ):
+        self.settings = settings or Settings()
+        # La clé passée explicitement (surcharge CLI) reste prioritaire.
+        self.api_key = api_key or self.settings.nvd_api_key
+        self.max_per_service = max(0, max_per_service)
+        self.delay = self.settings.nvd_interval() if delay is None else max(0.0, delay)
+        self._failures = 0
+        self._disabled = False
 
     def should_run(self, ctx: Context) -> bool:
         # On ne tourne que si la recon a trouvé au moins un service versionné.
@@ -53,6 +75,7 @@ class CveLookup(Module):
 
     def run(self, ctx: Context, scope: Scope) -> None:
         seen: set[str] = set()
+        first = True
         for svc in ctx.all_services():
             if not (svc.product and svc.version):
                 continue
@@ -60,44 +83,49 @@ class CveLookup(Module):
             if key in seen:
                 continue
             seen.add(key)
+            if self._disabled:
+                ctx.log(self.name, "NVD indisponible : requêtes restantes ignorées (disjoncteur ouvert).")
+                break
+            if not first:
+                self._respect_quota()
+            first = False
             self._lookup(ctx, svc)
+
+    # ------------------------------------------------------------------ #
+    def _respect_quota(self) -> None:
+        """Respecte le quota NVD (6 s sans clé, ~0,7 s avec clé)."""
+        if self.delay:
             time.sleep(self.delay)
 
     def _lookup(self, ctx: Context, svc: Service) -> None:
         query = f"{svc.product} {svc.version}".strip()
-        params = {"keywordSearch": query, "resultsPerPage": 20}
-        url = f"{NVD_URL}?{urllib.parse.urlencode(params)}"
-        headers = {"User-Agent": "redteam-orchestrator/edu"}
+        params = {"keywordSearch": query, "resultsPerPage": self.settings.nvd_max_results}
+        url = f"{self.settings.nvd_base_url}?{urllib.parse.urlencode(params)}"
+        headers = {"User-Agent": self.settings.user_agent, "Accept": "application/json"}
         if self.api_key:
             headers["apiKey"] = self.api_key
 
         ctx.log(self.name, f"NVD : recherche CVE pour '{query}'")
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except Exception as e:  # noqa: BLE001
-            ctx.log(self.name, f"Échec requête NVD pour '{query}' : {e!r}")
+        data = self._fetch(ctx, url, headers, query)
+        if data is None:
             return
 
-        vulns = data.get("vulnerabilities", [])
-        scored = []
-        for item in vulns:
+        scored: list[tuple[float, str, str, str]] = []
+        for item in data.get("vulnerabilities", []):
             cve = item.get("cve", {})
             cve_id = cve.get("id", "")
             score = _extract_cvss(cve)
-            desc = _extract_desc(cve)
-            scored.append((score, cve_id, desc))
+            scored.append((score, cve_id, _extract_desc(cve), _impact_summary(cve)))
 
         # Les plus graves d'abord
         scored.sort(key=lambda x: x[0], reverse=True)
-        for score, cve_id, desc in scored[: self.max_per_service]:
+        for score, cve_id, desc, impact in scored[: self.max_per_service]:
             ctx.add_finding(
                 Finding(
                     host=svc.host,
                     title=f"{cve_id} — {svc.product} {svc.version} (CVSS {score})",
                     severity=_cvss_severity(score),
-                    detail=f"{desc[:280]} {_impact_summary(cve)}".strip(),
+                    detail=f"{desc[:280]} {impact}".strip(),
                     evidence=f"Service {svc.name} sur {svc.host}:{svc.port}",
                     source_module=self.name,
                     cve=cve_id,
@@ -110,6 +138,52 @@ class CveLookup(Module):
                            f"Confirmer l'applicabilité de {cve_id} à cette version/configuration"],
                 )
             )
+
+    # ------------------------------------------------------------------ #
+    def _fetch(self, ctx: Context, url: str, headers: dict[str, str], query: str) -> dict | None:
+        """Requête NVD avec recul borné et disjoncteur (jamais d'acharnement)."""
+        attempts = max(1, self.settings.http_retries + 1)
+        for attempt in range(attempts):
+            try:
+                req = urllib.request.Request(url, headers=headers)  # noqa: S310
+                # URL construite depuis `nvd_base_url`, validé en https:// par Settings :
+                # aucune entrée utilisateur ne peut changer le schéma.
+                with urllib.request.urlopen(req, timeout=self.settings.http_timeout) as resp:  # noqa: S310
+                    raw = resp.read(self.settings.http_max_bytes)
+                self._failures = 0
+                return json.loads(raw.decode("utf-8", "replace"))
+            except urllib.error.HTTPError as exc:
+                # 403 = clé absente/invalide : inutile de réessayer.
+                if exc.code == 403:
+                    ctx.log(self.name, "NVD a refusé la requête (403) : clé API absente ou invalide.")
+                    self._disabled = True
+                    return None
+                if exc.code == 404:
+                    ctx.log(self.name, f"Aucune CVE trouvée pour '{query}' (404).")
+                    return None
+                retryable = exc.code == 429 or 500 <= exc.code < 600
+                if not retryable or attempt == attempts - 1:
+                    ctx.log(self.name, f"Échec NVD pour '{query}' : HTTP {exc.code}")
+                    self._count_failure(ctx)
+                    return None
+                backoff = min(30.0, self.delay * (2 ** attempt) or 2.0)
+                ctx.log(self.name, f"NVD saturé (HTTP {exc.code}) : pause {backoff:.1f}s puis nouvel essai.")
+                time.sleep(backoff)
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                if attempt == attempts - 1:
+                    ctx.log(self.name, f"Échec requête NVD pour '{query}' : {exc!r}")
+                    self._count_failure(ctx)
+                    return None
+                backoff = min(30.0, self.delay * (2 ** attempt) or 2.0)
+                ctx.log(self.name, f"NVD injoignable ({exc!r}) : pause {backoff:.1f}s puis nouvel essai.")
+                time.sleep(backoff)
+        return None
+
+    def _count_failure(self, ctx: Context) -> None:
+        self._failures += 1
+        if self._failures >= MAX_CONSECUTIVE_FAILURES:
+            self._disabled = True
+            ctx.log(self.name, "Trop d'échecs NVD consécutifs : matching CVE interrompu pour cette mission.")
 
 
 def _extract_cvss(cve: dict) -> float:

@@ -1,12 +1,15 @@
 """Tests de la qualité des détections (item 7) : signatures de contenu + confiance."""
 
-from core.context import Context, Finding
 from core import reporting
-from modules.enum_http import HttpEnum
+from core.context import Context, Finding
 from modules.cve_lookup import _impact_summary
 from modules.enum_http import (
-    looks_like_env, looks_like_git_head, looks_like_phpinfo,
-    looks_like_robots, looks_like_server_status,
+    HttpEnum,
+    looks_like_env,
+    looks_like_git_head,
+    looks_like_phpinfo,
+    looks_like_robots,
+    looks_like_server_status,
 )
 
 

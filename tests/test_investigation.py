@@ -13,10 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 
-import pytest
-
 from core.context import Context, Finding
-from core.scope import Scope, ScopeViolation, guard
 from core.investigation import (
     Authorization,
     Budget,
@@ -33,6 +30,7 @@ from core.investigation import (
     StopReason,
     redact,
 )
+from core.scope import Scope, guard
 
 
 # --------------------------------------------------------------------------- #

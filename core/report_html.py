@@ -4,19 +4,38 @@ report_html.py — Rapport HTML auto-suffisant (CSS inline, aucune dépendance).
 Rendu propre, lisible, imprimable en PDF depuis n'importe quel navigateur
 (Ctrl+P). Reprend les mêmes sections que le rapport Markdown, avec des badges
 de criticité colorés.
+
+Les données affichées viennent des fonctions de présentation partagées de
+:mod:`core.reporting` (score par cible, synthèse exécutive, chemins d'attaque,
+plan de remédiation) : le HTML ne peut donc pas afficher une conclusion
+différente du Markdown ou du PDF.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
 from core.attack import describe
 from core.context import Context
 from core.reporting import (
-    CONF_LABEL, SEV_LABEL, SEV_ORDER, _authorization_details,
-    _finding_report_fields, _risk_score,
+    CONF_LABEL,
+    PRIORITY_LABEL,
+    SEV_LABEL,
+    SEV_ORDER,
+    _authorization_details,
+    _finding_evidence,
+    _finding_report_fields,
+    _finding_steps,
+    _risk_score,
+    decision_paragraphs,
+    ensure_analysis,
+    executive_paragraphs,
+    hypothesis_rows,
+    path_rows,
+    remediation_rows,
+    risk_rows,
 )
 from core.scope import Scope
 
@@ -24,6 +43,7 @@ SEV_COLOR = {
     "critical": "#7f1d1d", "high": "#b91c1c", "medium": "#c2410c",
     "low": "#a16207", "info": "#334155",
 }
+PRIORITY_COLOR = {"P1": "#7f1d1d", "P2": "#b91c1c", "P3": "#c2410c", "P4": "#334155"}
 
 CSS = """
 :root{
@@ -50,48 +70,64 @@ pre{background:linear-gradient(180deg,#0f172a,#0b1020);color:#d8e6ff;padding:14p
 """
 
 
+def _badge(text: str, color: str) -> str:
+    return f"<span class='badge' style='background:{color}'>{escape(text)}</span>"
+
+
 def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None = None,
                   scope: Scope | None = None) -> Path:
+    ensure_analysis(ctx, scope)
     out = Path(out_path)
     score, label = _risk_score(ctx)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    counts: dict[str, int] = {}
-    for f in ctx.findings:
-        counts[f.severity] = counts.get(f.severity, 0) + 1
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
     h: list[str] = []
-    h.append(f"<!doctype html><html lang='fr'><head><meta charset='utf-8'>")
+    h.append("<!doctype html><html lang='fr'><head><meta charset='utf-8'>")
     h.append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
     h.append(f"<title>Rapport Red Team</title><style>{CSS}</style></head><body>")
     h.append("<h1>Rapport de mission — Red Team Orchestrator</h1>")
-    h.append(f"<p class='muted'>Généré le {now} · Profil furtif : <b>{escape(stealth_name or 'n/a')}</b> · Mission : <b>exploitation autorisée</b></p>")
+    h.append(f"<p class='muted'>Généré le {now} · Profil furtif : <b>{escape(stealth_name or 'n/a')}</b></p>")
 
+    # --- Score de risque par cible (en tête) -------------------------------- #
+    h.append("<h2>Score de risque par cible</h2>")
+    rows = risk_rows(ctx)
+    if rows:
+        h.append(f"<p><b>Score global : {score}/100 — {escape(label)}</b></p>")
+        h.append("<table><tr><th>Cible</th><th>Score</th><th>Niveau</th>"
+                 "<th>Potentiel</th><th>Constats</th><th>CVSS max</th></tr>")
+        for row in rows:
+            h.append(
+                f"<tr><td><code>{escape(row['host'])}</code></td>"
+                f"<td>{row['score']:.0f}</td><td>{escape(row['label'])}</td>"
+                f"<td>{row['potential']:.0f}</td>"
+                f"<td>{row['findings']} ({row['critical']}/{row['high']})</td>"
+                f"<td>{row['max_cvss']:.1f}</td></tr>"
+            )
+        h.append("</table>")
+    else:
+        h.append("<p class='muted'>Aucune cible évaluée.</p>")
+
+    # --- Résumé exécutif ---------------------------------------------------- #
+    h.append("<h2>Résumé exécutif</h2><div class='summary-box'>")
+    for paragraph in executive_paragraphs(ctx):
+        h.append(f"<p>{escape(paragraph)}</p>")
+    h.append("</div>")
+
+    # --- Périmètre ---------------------------------------------------------- #
     h.append("<h2>Autorisation et périmètre</h2><div class='summary-box'>")
     for detail in _authorization_details(ctx, scope):
         h.append(f"<p>{escape(detail)}</p>")
     h.append("</div>")
 
+    # --- KPI ---------------------------------------------------------------- #
     h.append("<div>")
     h.append(f"<div class='kpi'><span class='n'>{len(ctx.hosts)}</span>hôtes</div>")
     h.append(f"<div class='kpi'><span class='n'>{len(ctx.all_services())}</span>services</div>")
     h.append(f"<div class='kpi'><span class='n'>{len(ctx.findings)}</span>findings</div>")
-    h.append(f"<div class='kpi'><span class='n'>{score}/100</span>RISQUE ({label})</div>")
+    h.append(f"<div class='kpi'><span class='n'>{score}/100</span>RISQUE ({escape(label)})</div>")
     h.append("</div>")
 
-    h.append("<div class='summary-box'>")
-    h.append("<strong>Threat assessment :</strong> mission cyber tactique menée au sein du périmètre autorisé, avec validation des chemins d'attaque et documentation des risques critiques. ")
-    h.append("<br><strong>Impact prioritaire :</strong> surface exposée active ; les chemins d'exploitation doivent être corrigés selon la criticité. ")
-    h.append("<br><strong>Évaluation finale :</strong> " + escape(label) + " — niveau de risque opérationnel élevé et action corrective immédiate recommandée.")
-    h.append("</div>")
-
-    h.append("<h2>Briefing exécutif</h2>")
-    h.append("<div class='summary-box'>")
-    h.append("<strong>Objectif de la mission :</strong> valider les chemins d'attaque exploitable à l'intérieur du périmètre autorisé et documenter les vulnérabilités avec preuve.")
-    h.append("<br><strong>Posture actuelle :</strong> la surface exposée est active, les chemins critiques ont été identifiés et la remédiation doit être priorisée selon la criticité.")
-    h.append("<br><strong>Évaluation globale :</strong> " + escape(label) + " — le niveau de risque justifie une action corrective immédiate.")
-    h.append("</div>")
-
-    # Surface d'attaque
+    # --- Surface d'attaque -------------------------------------------------- #
     h.append("<h2>Surface d'attaque</h2>")
     for host in ctx.hosts.values():
         name = escape(host.address) + (f" ({escape(host.hostname)})" if host.hostname else "")
@@ -107,31 +143,96 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
         else:
             h.append("<p class='muted'>Aucun service ouvert détecté.</p>")
 
-    # Findings
+    # --- Findings ----------------------------------------------------------- #
     h.append("<h2>Vulnérabilités &amp; findings</h2>")
+    if not ctx.findings:
+        h.append("<p class='muted'>Aucun finding enregistré.</p>")
     for f in sorted(ctx.findings, key=lambda x: SEV_ORDER.get(x.severity, 9)):
         title, detail, remediation = _finding_report_fields(f)
         color = SEV_COLOR.get(f.severity, "#334155")
         h.append(f"<div class='finding' style='border-left-color:{color}'>")
-        h.append(f"<span class='badge' style='background:{color}'>{SEV_LABEL.get(f.severity, f.severity.upper())}</span> ")
+        h.append(_badge(SEV_LABEL.get(f.severity, f.severity.upper()), color) + " ")
         h.append(f"<b>{escape(title)}</b>")
         h.append(f"<div class='muted'>Hôte : <code>{escape(f.host)}</code> · "
                  f"Confiance : {escape(CONF_LABEL.get(f.confidence, f.confidence))}</div>")
         if detail:
             h.append(f"<div>{escape(detail)}</div>")
-        if f.evidence:
-            h.append(f"<div class='muted'>Preuve : {escape(f.evidence)}</div>")
-        if f.steps:
-            h.append("<div class='muted'>Reproduction : " +
-                     escape(" → ".join(f.steps)) + "</div>")
+        evidence = _finding_evidence(f)
+        if evidence:
+            h.append(f"<div class='muted'>Preuve : {escape(evidence)}</div>")
+        steps = _finding_steps(f)
+        if steps:
+            h.append("<div class='muted'>Reproduction : " + escape(" → ".join(steps)) + "</div>")
         if f.attack_refs:
             h.append("<div class='att'>MITRE ATT&amp;CK : " +
                      " ; ".join(escape(describe(t)) for t in f.attack_refs) + "</div>")
         if remediation:
-            h.append(f"<div class='rem'>🛠 Remédiation : {escape(remediation)}</div>")
+            h.append(f"<div class='rem'>Remédiation : {escape(remediation)}</div>")
         h.append("</div>")
 
-    # Timeline
+    # --- Chemins d'attaque -------------------------------------------------- #
+    paths = path_rows(ctx)
+    if paths:
+        h.append("<h2>Chemins d'attaque probables</h2>")
+        h.append("<p class='muted'>Chaînes déduites de la surface observée : elles ne sont pas "
+                 "exploitées automatiquement, elles indiquent où une compromission est la plus rentable.</p>")
+        h.append("<table><tr><th>#</th><th>Chemin</th><th>Probabilité</th>"
+                 "<th>Impact CVSS</th><th>Criticité</th></tr>")
+        for index, row in enumerate(paths, start=1):
+            h.append(f"<tr><td>{index}</td><td>{escape(row['name'])}</td>"
+                     f"<td>{row['probability']}%</td><td>{row['impact']:.1f}</td>"
+                     f"<td>{row['score']:.1f}/10</td></tr>")
+        h.append("</table>")
+        for index, row in enumerate(paths, start=1):
+            h.append(f"<h3>Chemin {index} — {escape(row['name'])}</h3><ol>")
+            for step in row["steps"]:
+                h.append(f"<li><b>{escape(step['tactic'])}</b> ({escape(step['technique'])}) — "
+                         f"{escape(step['description'])} <code>{escape(step['host'])}</code></li>")
+            h.append("</ol>")
+
+    # --- Raisonnement ------------------------------------------------------- #
+    narrative = decision_paragraphs(ctx)
+    hypotheses = hypothesis_rows(ctx)
+    if narrative or hypotheses:
+        h.append("<h2>Comment le bot a décidé</h2><div class='summary-box'>")
+        for paragraph in narrative:
+            h.append(f"<p>{escape(paragraph)}</p>")
+        h.append("</div>")
+        if hypotheses:
+            h.append("<table><tr><th>Hypothèse</th><th>Cible</th><th>Probabilité</th>"
+                     "<th>État</th><th>CVSS</th><th>Risque attendu</th></tr>")
+            for row in hypotheses:
+                h.append(f"<tr><td>{escape(row['title'])}</td><td><code>{escape(row['host'])}</code></td>"
+                         f"<td>{row['probability']}%</td><td>{escape(row['status'])}</td>"
+                         f"<td>{row['cvss']:.1f}</td><td>{row['expected']:.1f}</td></tr>")
+            h.append("</table>")
+
+    # --- Remédiation -------------------------------------------------------- #
+    h.append("<h2>Plan de remédiation (Blue Team)</h2>")
+    items = remediation_rows(ctx)
+    if not items:
+        h.append("<p class='muted'>Aucune action de correction n'a pu être déduite des constats.</p>")
+    for priority in ("P1", "P2", "P3", "P4"):
+        subset = [row for row in items if row["priority"] == priority]
+        if not subset:
+            continue
+        h.append(f"<h3>{_badge(PRIORITY_LABEL[priority], PRIORITY_COLOR[priority])}</h3>")
+        h.append("<table><tr><th>Action</th><th>Gravité</th><th>Cibles</th>"
+                 "<th>Effort</th><th>Référentiels</th><th>Vérification</th></tr>")
+        for row in subset:
+            targets = ", ".join(escape(t) for t in row["targets"]) or "—"
+            controls = escape(", ".join(row["controls"]) or "—")
+            quick = " <b>(quick win)</b>" if row["quick_win"] else ""
+            h.append(
+                f"<tr><td><b>{escape(row['title'])}</b>{quick}<br><span class='muted'>"
+                f"{escape(row['action'])}</span></td>"
+                f"<td>{escape(row['severity_label'])}</td><td>{targets}</td>"
+                f"<td>{escape(row['effort'])}</td><td>{controls}</td>"
+                f"<td>{escape(row['verification'])}</td></tr>"
+            )
+        h.append("</table>")
+
+    # --- Timeline ----------------------------------------------------------- #
     h.append("<h2>Déroulé de la mission</h2><pre>")
     for e in ctx.timeline:
         h.append(escape(f"{e['ts']}  [{e['module']}] {e['message']}"))

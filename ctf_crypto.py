@@ -22,7 +22,6 @@ import base64
 import binascii
 import codecs
 import re
-import string
 import sys
 
 DEFAULT_FLAG_RE = re.compile(r"[A-Za-z0-9_]{2,}\{[^}]{1,}\}")  # ex: flag{...}, HTB{...}

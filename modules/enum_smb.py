@@ -44,7 +44,10 @@ class SmbEnum(Module):
             if svc.port in (445, 139) or svc.name in ("microsoft-ds", "netbios-ssn", "smb")
         }
         for host in hosts_with_smb:
-            guard(scope, host)
+            # Le port fait partie de la décision : `allowed_ports` doit s'appliquer
+            # aux scripts SMB comme au reste (correctif d'audit).
+            for port in sorted({svc.port for svc in ctx.all_services() if svc.host == host and svc.port in (139, 445)}):
+                guard(scope, host, port=port)
             self.stealth.sleep()
             self._nmap_smb(ctx, host)
             self._smbclient_shares(ctx, host)

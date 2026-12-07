@@ -2,11 +2,11 @@
 
 import json
 
-from core.context import Context, Finding, Service
 from core import reporting
-from core.scope import Scope
+from core.context import Context, Finding, Service
 from core.report_html import generate_html
 from core.report_pdf import generate_pdf
+from core.scope import Scope
 from modules.report_module import ReportModule
 
 
@@ -21,8 +21,10 @@ def _ctx_with_findings():
 
 
 def test_risk_score_increases_with_severity():
-    low = Context(); low.add_finding(Finding(host="h", title="t", severity="low"))
-    crit = Context(); crit.add_finding(Finding(host="h", title="t", severity="critical"))
+    low = Context()
+    low.add_finding(Finding(host="h", title="t", severity="low"))
+    crit = Context()
+    crit.add_finding(Finding(host="h", title="t", severity="critical"))
     assert reporting._risk_score(crit)[0] > reporting._risk_score(low)[0]
 
 

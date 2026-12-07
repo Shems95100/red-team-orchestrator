@@ -30,6 +30,7 @@ class ReportModule(Module):
 
     def run(self, ctx: Context, scope: Scope) -> None:
         stem = str(Path(self.out_path).with_suffix(""))
+        Path(stem).parent.mkdir(parents=True, exist_ok=True)
 
         md = reporting.generate(ctx, stem + ".md", stealth_name=self.stealth_name, scope=scope)
         ctx.log(self.name, f"Rapport Markdown : {md}")

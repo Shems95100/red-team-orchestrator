@@ -37,9 +37,8 @@ class Module:
         """True si le module est autorisé à s'exécuter dans le cadre courant."""
         if not self.enabled:
             return False
-        if self.phase == "exploit" and self.dry_run:
-            return False
-        return True
+        # Un module d'exploitation n'est jamais actif en dry-run.
+        return not (self.phase == "exploit" and self.dry_run)
 
     def has_serious_finding(self, ctx: Context, keywords: list[str] | tuple[str, ...] | str | None = None) -> bool:
         """Vrai si le contexte contient une vulnérabilité sérieuse de type attendu."""
@@ -50,24 +49,53 @@ class Module:
                                                      allow_exploit=True)
         return policy.can_exploit(ctx, keywords=keywords)
 
-    def has_service_ready_for_exploit(self, ctx: Context, service_names: list[str] | tuple[str, ...], ports: list[int] | tuple[int, ...],
-                                     keywords: list[str] | tuple[str, ...] | str | None = None) -> bool:
-        """Active un PoC démonstratif si le service est exposé et le mode exploitation est autorisé."""
+    def exploit_evidence_state(
+        self,
+        ctx: Context,
+        service_names: list[str] | tuple[str, ...] = (),
+        ports: list[int] | tuple[int, ...] = (),
+        keywords: list[str] | tuple[str, ...] | str | None = None,
+    ) -> str:
+        """État de préparation d'un module offensif sur une surface donnée.
+
+        Trois valeurs, et la distinction est essentielle :
+
+        * ``"evidence"``    — un finding sérieux existe : on peut *vérifier*.
+        * ``"surface_only"`` — le service est joignable mais **rien n'est prouvé** :
+          le module peut investiguer, jamais conclure.
+        * ``"none"``        — rien à faire.
+
+        Cette séparation corrige le défaut de la version précédente, où
+        ``should_run() == True`` suffisait à produire un finding « critique ».
+        """
+        wanted_names = {name.lower() for name in service_names}
         services = [
             svc for svc in ctx.all_services()
-            if (svc.name.lower() in {name.lower() for name in service_names} or svc.port in ports)
+            if (svc.name.lower() in wanted_names or svc.port in ports)
         ]
         if not services:
-            return False
+            return "none"
+        if self.has_serious_finding(ctx, keywords):
+            return "evidence"
+        # Mode actif : on autorise l'INVESTIGATION d'un service exposé, pas une
+        # conclusion. Un score d'hôte n'est pas une preuve.
+        if (
+            self.exploit_policy
+            and self.exploit_policy.allow_exploit
+            and any(ctx.host_priority(svc.host) >= 6 for svc in services)
+        ):
+            return "surface_only"
+        return "none"
 
-        if self.exploit_policy and self.exploit_policy.allow_exploit:
-            if self.has_serious_finding(ctx, keywords):
-                return True
-            # En mode exploitation active, on accepte aussi les services exposés avec un
-            # score host suffisant pour maintenir une démonstration offensive utile.
-            return any(ctx.host_priority(svc.host) >= 6 for svc in services)
+    def has_service_ready_for_exploit(self, ctx: Context, service_names: list[str] | tuple[str, ...], ports: list[int] | tuple[int, ...],
+                                     keywords: list[str] | tuple[str, ...] | str | None = None) -> bool:
+        """Vrai si le module a quelque chose à vérifier sur cette surface.
 
-        return self.has_serious_finding(ctx, keywords)
+        Attention : ``True`` ne signifie **pas** « vulnérabilité confirmée ».
+        Utiliser :meth:`exploit_evidence_state` pour connaître la nature de la
+        décision (preuve vs simple exposition).
+        """
+        return self.exploit_evidence_state(ctx, service_names, ports, keywords) != "none"
 
     def should_run(self, ctx: Context) -> bool:
         """

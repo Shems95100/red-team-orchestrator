@@ -40,10 +40,11 @@ class AdEnum(Module):
         }
 
         for host in sorted(hosts):
-            guard(scope, host)
+            ports = sorted({svc.port for svc in ctx.all_services() if svc.host == host})
+            for port in ports:
+                guard(scope, host, port=port)
             self.stealth.sleep()
 
-            ports = sorted({svc.port for svc in ctx.all_services() if svc.host == host})
             ad_ports = [p for p in ports if p in {88, 389, 636, 3268, 3269, 464}]
             smb_ports = [p for p in ports if p in {445, 139}]
 
@@ -51,9 +52,9 @@ class AdEnum(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Services d’annuaire Active Directory exposés",
-                        severity="high" if any(p in {389, 636, 3268, 3269} for p in ad_ports) else "medium",
-                        confidence="firm",
+                        title="Indice de services d’annuaire Active Directory exposés",
+                        severity="medium",
+                        confidence="tentative",  # co-occurrence de ports ≠ preuve d'un AD
                         detail=(
                             "Des services LDAP / Kerberos / DC ou leurs équivalents sont visibles. "
                             "Cette combinaison est hautement indicative d’une présence AD."
@@ -77,9 +78,9 @@ class AdEnum(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Candidat contrôleur de domaine / environnement AD détecté",
-                        severity="critical",
-                        confidence="firm",
+                        title="Candidat contrôleur de domaine (à confirmer)",
+                        severity="medium",
+                        confidence="tentative",  # SMB + LDAP co-occurrents ≠ DC prouvé
                         detail=(
                             "Les services SMB et LDAP/Kerberos cohabitent sur la même cible — cela correspond à un "
                             "modèle typique de contrôleur de domaine ou de machine AD importante."

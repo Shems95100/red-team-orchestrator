@@ -1,6 +1,6 @@
 """Tests des profils de furtivité."""
 
-from core.stealth import get_profile, PROFILES
+from core.stealth import PROFILES, get_profile
 
 
 def test_ghost_is_slowest():

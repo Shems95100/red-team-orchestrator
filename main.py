@@ -22,27 +22,30 @@ import logging
 import sys
 from pathlib import Path
 
+from core.config import ConfigError, Settings
 from core.engine import Engine
 from core.exploit_policy import ExploitPolicy
 from core.scope import Scope
 from core.stealth import get_profile
+from modules.ai_planner import AiPlanner
 from modules.audit_notice import AuditNotice
 from modules.base import Module
-from modules.cve_lookup import CveLookup
 from modules.check_default_creds import DefaultCredsHTTP
-from modules.enum_http import HttpEnum
-from modules.enum_smb import SmbEnum
+from modules.cve_lookup import CveLookup
 from modules.enum_ad import AdEnum
-from modules.enum_winrm import WinRmEnum
+from modules.enum_http import HttpEnum
 from modules.enum_identity import IdentityEnum
-from modules.privilege_path import PrivilegePath
+from modules.enum_smb import SmbEnum
+from modules.enum_winrm import WinRmEnum
 from modules.exploit_ssh import ExploitSSH
 from modules.exploit_web import ExploitWeb
 from modules.investigation_module import InvestigationModule
-from modules.post_exploit import PostExploit
-from modules.recon_nmap import NmapRecon
 from modules.osint import OsintRecon
+from modules.post_exploit import PostExploit
+from modules.privilege_path import PrivilegePath
+from modules.recon_nmap import NmapRecon
 from modules.report_module import ReportModule
+from modules.web_probe import WebProbe
 
 
 def setup_logging(verbose: bool, log_file: str | None) -> None:
@@ -89,6 +92,41 @@ def resolve_runtime_profile(args: argparse.Namespace) -> None:
         args.dry_run = False
 
 
+def settings_from_args(args: argparse.Namespace) -> Settings:
+    """Charge la configuration (défauts → YAML → env → CLI) de façon centralisée.
+
+    La clé NVD n'est plus lue depuis un argument obligatoire : elle vient de
+    ``rto.yaml`` ou de ``RTO_NVD_API_KEY``. ``--nvd-key`` reste accepté comme
+    surcharge explicite (pratique en CI), mais n'est jamais la seule voie.
+    """
+    overrides = {
+        "nvd_api_key": args.nvd_key,
+        "mode": args.mode,
+        "stealth": args.stealth,
+        "min_severity": args.exploit_min_severity,
+        "log_file": args.log_file,
+        "report_dir": args.report_dir,
+    }
+    try:
+        return Settings.load(args.config, overrides=overrides)
+    except ConfigError as exc:
+        sys.exit(f"[!] Configuration invalide : {exc}")
+
+
+def apply_settings(args: argparse.Namespace, settings: Settings) -> None:
+    """Complète les options CLI absentes avec les valeurs de la configuration."""
+    if args.mode is None:
+        args.mode = settings.mode
+    if args.stealth is None:
+        args.stealth = settings.stealth
+    if args.exploit_min_severity is None:
+        args.exploit_min_severity = settings.min_severity
+    if args.nvd_key is None:
+        args.nvd_key = settings.nvd_api_key or None
+    if args.log_file is None and settings.log_file:
+        args.log_file = settings.log_file
+
+
 def build_modules(
     nvd_key: str | None,
     report_path: str,
@@ -101,8 +139,12 @@ def build_modules(
     allow_data_access: bool = False,
     allow_service_shutdown: bool = False,
     allow_web_shutdown: bool = False,
+    *,
+    settings: Settings | None = None,
+    evidence_dir: str | None = None,
 ) -> list[Module]:
     """Catalogue des capacités du bot. Ajoute tes modules ici."""
+    settings = settings or Settings()
     stealth = get_profile(stealth_name)
     resolved_mode = mode or ("exploit" if allow_exploit is None or allow_exploit else "audit")
     resolved_allow = resolved_mode != "audit" and (
@@ -124,14 +166,25 @@ def build_modules(
 
     modules: list[Module] = [
         NmapRecon(stealth=stealth),
-        OsintRecon(),                          # phase recon (OSINT passif)            # phase recon (furtive)
+        OsintRecon(settings=settings),         # phase recon (OSINT passif)
         HttpEnum(stealth=stealth, safe_mode=resolved_mode == "audit"),
+        WebProbe(                              # phase enum (preuves web réelles)
+            stealth=stealth,
+            timeout=settings.http_timeout,
+            retries=settings.http_retries,
+            capture_dir=evidence_dir,
+        ),
         SmbEnum(stealth=stealth),              # phase enum (SMB / Active Directory)
         AdEnum(stealth=stealth),               # phase enum (AD / LDAP / Kerberos)
         WinRmEnum(stealth=stealth),            # phase enum (Windows remote management / RDP)
         IdentityEnum(stealth=stealth),         # phase enum (identity / privilege paths / admin surfaces)
         PrivilegePath(stealth=stealth),        # phase post (map likely enterprise privilege route)
-        CveLookup(api_key=nvd_key),            # phase vuln
+        AiPlanner(                             # phase vuln : raisonne avant d'exploiter
+            budget=settings.max_plan_actions,
+            max_paths=settings.max_attack_paths,
+            max_depth=settings.max_path_depth,
+        ),
+        CveLookup(api_key=nvd_key, settings=settings),  # phase vuln (NVD à jour)
         InvestigationModule(),                 # phase vuln : confirme les findings (anti-faux-positif)
         DefaultCredsHTTP(stealth=stealth),     # phase exploit (exemple / template)
         ExploitSSH(stealth=stealth),           # phase exploit (SSH)
@@ -195,11 +248,15 @@ def main() -> None:
     p.add_argument("--scope", required=True, help="Fichier YAML du périmètre autorisé")
     p.add_argument("--targets", nargs="*", default=[], help="Cibles (IP ou hôtes)")
     p.add_argument("--targets-file", help="Fichier texte, une cible par ligne")
-    p.add_argument("--nvd-key", default=None, help="Clé API NVD (optionnelle, accélère le matching CVE)")
+    p.add_argument("--config", default=None,
+                   help="Fichier de configuration YAML (défaut : rto.yaml s'il existe à la racine)")
+    p.add_argument("--report-dir", default=None,
+                   help="Dossier des preuves et exports (surcharge report_dir de la config)")
+    p.add_argument("--nvd-key", default=None, help="Clé API NVD (surcharge la config / RTO_NVD_API_KEY)")
     p.add_argument("--report", default="rapport.md", help="Chemin du rapport de sortie")
-    p.add_argument("--stealth", default="quiet", choices=["ghost", "quiet", "normal"],
+    p.add_argument("--stealth", default=None, choices=["ghost", "quiet", "normal"],
                    help="Profil de furtivité : ghost (le plus discret, mode fantôme) | quiet | normal (rapide)")
-    p.add_argument("--mode", choices=["audit", "validate", "exploit"], default="audit",
+    p.add_argument("--mode", choices=["audit", "validate", "exploit"], default=None,
                    help="Mode d'exécution : audit (défaut prudent, aucun exploit), validate, exploit (lab autorisé uniquement).")
     p.add_argument("--demo", action="store_true",
                    help="Active la démonstration premium : mode exploit + autorisation explicite + briefing de mission.")
@@ -213,7 +270,7 @@ def main() -> None:
                    help="Autorise explicitement un arrêt de service contrôlé dans le périmètre de test, après preuve explicite.")
     p.add_argument("--allow-web-disable", action="store_true",
                    help="Autorise explicitement l'arrêt ou la désactivation d'un service web dans le lab, après preuve explicite.")
-    p.add_argument("--exploit-min-severity", choices=["low", "medium", "high", "critical"], default="low",
+    p.add_argument("--exploit-min-severity", choices=["low", "medium", "high", "critical"], default=None,
                    help="Seuil minimum de gravité requis avant qu'un PoC soit autorisé.")
     p.add_argument("--require-evidence", action=argparse.BooleanOptionalAction, default=False,
                    help="Exige au moins un élément de preuve (CVE, détail, preuve de reproduction) avant exploitation.")
@@ -223,7 +280,18 @@ def main() -> None:
     p.add_argument("--log-file", default=None, help="Écrire aussi les logs dans ce fichier")
     args = p.parse_args()
 
+    # 1) Configuration centralisée (défauts → rto.yaml → variables RTO_* → CLI).
+    settings = settings_from_args(args)
+    # 2) Les profils --auto / --demo ont le dernier mot sur le mode et la furtivité.
     resolve_runtime_profile(args)
+    # 3) Les options encore absentes prennent la valeur de la configuration.
+    apply_settings(args, settings)
+    if args.mode is None:
+        args.mode = "audit"
+    if args.stealth is None:
+        args.stealth = "quiet"
+    if args.exploit_min_severity is None:
+        args.exploit_min_severity = "low"
 
     setup_logging(args.verbose, args.log_file)
     log = logging.getLogger("rto")
@@ -242,6 +310,8 @@ def main() -> None:
     scope = Scope.from_file(args.scope)
     log.info(f"[*] Périmètre chargé : {len(scope.hosts)} hôte(s) + {len(scope.networks)} réseau(x) autorisés.")
     log.info(f"[*] Profil de furtivité : {args.stealth}")
+    log.info("[*] Configuration chargée : %s", ", ".join(f"{k}={v}" for k, v in sorted(settings.sources.items())) or "défauts")
+    log.debug("[*] Réglages effectifs : %s", settings.redacted_dict())
     log.info("[!] Rappel : n'utilise cet outil que sur des cibles explicitement autorisées.")
     effective_allow = args.mode != "audit" and (
         args.allow_exploit or args.mode == "exploit" or args.allow_data_access
@@ -277,6 +347,8 @@ def main() -> None:
             allow_data_access=args.allow_data_access,
             allow_service_shutdown=args.allow_service_stop,
             allow_web_shutdown=args.allow_web_disable,
+            settings=settings,
+            evidence_dir=str(Path(settings.report_dir) / "evidence"),
         ),
     )
     engine.run(targets)

@@ -1,15 +1,27 @@
-"""
-recon_nmap.py — Phase recon : orchestration de nmap.
+"""recon_nmap.py — Phase recon : orchestration de nmap.
 
-Le bot ne réinvente pas le scan : il pilote nmap (-sV pour détecter les
-services et versions), parse le XML de sortie, et remplit le Context avec les
-hôtes/services trouvés. Les phases suivantes s'appuient sur ça.
+Le bot ne réinvente pas le scan : il pilote nmap (``-sV`` pour les versions),
+parse le XML et remplit le Context. Les phases suivantes s'appuient dessus.
 
-Prérequis : nmap installé sur la machine (`sudo apt install nmap`).
+Durcissements apportés :
+
+* **validation de la cible** avant construction de la ligne de commande : une
+  entrée de ``scope.yaml`` commençant par ``-`` ne peut pas devenir une option
+  nmap (injection d'arguments) ;
+* **contrôle du code retour et de ``stderr``** : un nmap qui échoue (droits
+  insuffisants, cible morte) est journalisé, plus confondu avec « aucun port
+  ouvert » ;
+* **parsing XML protégé** : refus des DTD/entités (XXE / billion laughs) et
+  capture de ``ET.ParseError`` pour ne pas perdre les hôtes suivants ;
+* **``-Pn``** activé : en test de pentest, une cible qui filtre l'ICMP ne doit
+  pas produire un faux négatif silencieux ;
+* timeout configurable et ports restreints au périmètre.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,43 +33,85 @@ from core.scope import Scope, guard
 from core.stealth import StealthProfile, get_profile
 from modules.base import Module
 
+#: Un nom d'hôte valide, sans caractère de contrôle ni option.
+SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]{1,253}$")
+
+
+def is_safe_target(target: str) -> bool:
+    """True si la cible peut être passée telle quelle à nmap.
+
+    Refuse explicitement ce qui ressemble à une option (``-sS``, ``--script``),
+    à une liste (``10.0.0.1,10.0.0.2``) ou à une injection shell.
+    """
+    if not target or target.startswith("-") or "," in target:
+        return False
+    if not SAFE_TARGET_RE.match(target):
+        return False
+    try:
+        ipaddress.ip_address(target.strip("[]"))
+        return True
+    except ValueError:
+        return "." in target or target == "localhost"
+
 
 class NmapRecon(Module):
     name = "nmap-recon"
     phase = "recon"
     attack_refs = ["T1595", "T1046"]  # Active Scanning + Network Service Discovery
 
-    def __init__(self, stealth: StealthProfile | None = None, extra_args: list[str] | None = None):
-        # -sV : détection de version. Le reste (timing, top-ports, intensité,
-        # scan-delay...) vient du profil de furtivité : en mode "ghost" on passe
-        # en low-and-slow pour rester sous les seuils d'alerte de la blue team.
+    def __init__(
+        self,
+        stealth: StealthProfile | None = None,
+        extra_args: list[str] | None = None,
+        *,
+        timeout: int = 600,
+        skip_host_discovery: bool = True,
+    ):
         self.stealth = stealth or get_profile("quiet")
         self.base_args = ["-sV", *self.stealth.nmap_args()]
         self.extra_args = extra_args or []
+        self.timeout = timeout
+        self.skip_host_discovery = skip_host_discovery
 
     def should_run(self, ctx: Context) -> bool:
-        # La recon tourne tant qu'on n'a pas encore de services connus.
         return not ctx.all_services()
 
+    # ------------------------------------------------------------------ #
     def run(self, ctx: Context, scope: Scope) -> None:
         if not shutil.which("nmap"):
             ctx.log(self.name, "nmap introuvable. Installe-le : sudo apt install nmap")
             return
 
-        port_scope = ",".join(str(port) for port in sorted(scope.allowed_ports)) if scope.allowed_ports else f"top-{self.stealth.top_ports}"
+        port_scope = (
+            ",".join(str(port) for port in sorted(scope.allowed_ports))
+            if scope.allowed_ports
+            else f"top-{self.stealth.top_ports}"
+        )
         ctx.log(self.name, f"Profil : {self.stealth.name} (timing -T{self.stealth.nmap_timing}, ports={port_scope})")
+
         for address in list(ctx.hosts.keys()):
             guard(scope, address)  # refuse si hors périmètre
+            # Le filtrage de ports doit être vérifié AVANT le scan : si le
+            # périmètre n'autorise que 80/443, on ne scanne pas autre chose.
+            if scope.allowed_ports:
+                for port in sorted(scope.allowed_ports):
+                    guard(scope, address, port=port)
             self._scan_host(ctx, address, scope)
-            self.stealth.sleep()   # pause furtive avant la cible suivante
+            self.stealth.sleep()
 
     def _scan_command(self, address: str, scope: Scope, xml_path: Path | None = None) -> list[str]:
+        """Construit la commande nmap (liste d'arguments, jamais de shell)."""
+        if not is_safe_target(address):
+            raise ValueError(f"cible refusée pour nmap (format invalide) : {address!r}")
+
         args = list(self.base_args)
-        if scope.allowed_ports:
-            top_ports_index = args.index("--top-ports") if "--top-ports" in args else -1
-            if top_ports_index >= 0:
-                del args[top_ports_index:top_ports_index + 2]
+        if scope.allowed_ports and "--top-ports" in args:
+            index = args.index("--top-ports")
+            del args[index:index + 2]
+
         cmd = ["nmap", *args, *self.extra_args]
+        if self.skip_host_discovery and "-Pn" not in cmd:
+            cmd.append("-Pn")
         if scope.allowed_ports:
             cmd.extend(["-p", ",".join(str(port) for port in sorted(scope.allowed_ports))])
         if xml_path is not None:
@@ -65,27 +119,54 @@ class NmapRecon(Module):
         cmd.append(address)
         return cmd
 
+    # ------------------------------------------------------------------ #
     def _scan_host(self, ctx: Context, address: str, scope: Scope) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             xml_path = Path(tmp) / "scan.xml"
-            cmd = self._scan_command(address, scope, xml_path)
+            try:
+                cmd = self._scan_command(address, scope, xml_path)
+            except ValueError as exc:
+                ctx.log(self.name, str(exc))
+                return
+
             ctx.log(self.name, f"Scan : {' '.join(cmd)}")
             try:
-                subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=600)
+                result = subprocess.run(
+                    cmd, check=False, capture_output=True, text=True, timeout=self.timeout
+                )
             except subprocess.TimeoutExpired:
-                ctx.log(self.name, f"Timeout sur {address}")
+                ctx.log(self.name, f"Timeout après {self.timeout}s sur {address}")
                 return
+            except OSError as exc:
+                ctx.log(self.name, f"Échec d'exécution de nmap : {exc}")
+                return
+
+            if result.returncode not in (0, 1):
+                ctx.log(self.name, f"nmap a échoué (code {result.returncode}) : {result.stderr.strip()[:300]}")
+            elif result.stderr.strip():
+                ctx.log(self.name, f"nmap stderr : {result.stderr.strip()[:300]}")
+
             if not xml_path.exists():
                 ctx.log(self.name, f"Pas de sortie XML pour {address}")
                 return
             self._parse(ctx, address, xml_path)
 
     def _parse(self, ctx: Context, address: str, xml_path: Path) -> None:
-        root = ET.parse(xml_path).getroot()
+        """Parse le XML nmap en refusant toute DTD (anti-XXE)."""
+        raw = xml_path.read_bytes()
+        head = raw[:4096].lower()
+        if b"<!doctype" in head or b"<!entity" in raw.lower():
+            ctx.log(self.name, f"XML nmap refusé (DTD/entité détectée) pour {address}")
+            return
+        try:
+            root = ET.fromstring(raw)  # noqa: S314 — DTD déjà refusée ci-dessus
+        except ET.ParseError as exc:
+            ctx.log(self.name, f"XML nmap illisible pour {address} : {exc}")
+            return
+
         host = ctx.add_host(address)
         count = 0
         for host_el in root.findall("host"):
-            # OS best-guess si dispo
             for osmatch in host_el.findall("./os/osmatch"):
                 host.os_guess = osmatch.get("name", "")
                 break

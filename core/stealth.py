@@ -35,7 +35,8 @@ class StealthProfile:
 
     def sleep(self) -> None:
         """Pause furtive avec jitter — casse la régularité qui déclenche les alertes."""
-        delay = self.base_delay + random.uniform(-self.jitter, self.jitter)
+        # `random` suffit : il s'agit d'un jitter temporel, pas de crypto.
+        delay = self.base_delay + random.uniform(-self.jitter, self.jitter)  # noqa: S311
         if delay > 0:
             time.sleep(delay)
 

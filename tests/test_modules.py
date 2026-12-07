@@ -6,15 +6,15 @@ from core.report_pdf import generate_pdf
 from main import build_modules
 from modules.ctf_crypto import CryptoTriage
 from modules.ctf_osint import OsintTriage
+from modules.enum_ad import AdEnum
+from modules.enum_http import HttpEnum
+from modules.enum_identity import IdentityEnum
+from modules.enum_smb import SmbEnum
+from modules.enum_winrm import WinRmEnum
 from modules.forensics_triage import ForensicsTriage
+from modules.privilege_path import PrivilegePath
 from modules.reverse_triage import ReverseTriage
 from modules.web_ctf import WebCtf
-from modules.enum_smb import SmbEnum
-from modules.enum_http import HttpEnum
-from modules.enum_ad import AdEnum
-from modules.enum_winrm import WinRmEnum
-from modules.enum_identity import IdentityEnum
-from modules.privilege_path import PrivilegePath
 
 
 def _ctx_web():

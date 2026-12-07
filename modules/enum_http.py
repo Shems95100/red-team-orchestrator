@@ -19,12 +19,11 @@ Tout est furtif (pacing + jitter), rate-limité par hôte et scope-guardé.
 from __future__ import annotations
 
 import re
-import urllib.error
-import urllib.request
 
 from core.context import Context, Finding
+from core.net import NetworkError, scoped_request
 from core.ratelimit import RateLimiter
-from core.scope import Scope, guard
+from core.scope import Scope, ScopeViolation, guard
 from core.stealth import StealthProfile, get_profile
 from modules.base import Module
 
@@ -71,8 +70,8 @@ def looks_like_env(body: str) -> bool:
     if _is_html(body):
         return False
     # Au moins deux lignes CLE=VALEUR en MAJUSCULES (typique d'un .env).
-    lines = [l for l in body.splitlines() if l.strip() and not l.strip().startswith("#")]
-    kv = [l for l in lines if re.match(r"^[A-Z][A-Z0-9_]*=", l.strip())]
+    lines = [line for line in body.splitlines() if line.strip() and not line.strip().startswith("#")]
+    kv = [line for line in lines if re.match(r"^[A-Z][A-Z0-9_]*=", line.strip())]
     return len(kv) >= 2
 
 
@@ -82,7 +81,7 @@ def looks_like_server_status(body: str) -> bool:
 
 def looks_like_phpinfo(body: str) -> bool:
     low = body.lower()
-    return "phpinfo()" in low or "php version" in low and "<title>phpinfo" in low
+    return "phpinfo()" in low or ("php version" in low and "<title>phpinfo" in low)
 
 
 def looks_like_robots(body: str) -> bool:
@@ -96,12 +95,16 @@ class HttpEnum(Module):
     attack_refs = ["T1595", "T1083"]  # Active Scanning + File/Directory Discovery
 
     def __init__(self, stealth: StealthProfile | None = None, rate: RateLimiter | None = None,
-                 safe_mode: bool = False):
+                 safe_mode: bool = False, timeout: float = 10.0, verify_tls: bool = False):
         self.stealth = stealth or get_profile("quiet")
         self.safe_mode = safe_mode
         self.paths = AUDIT_PATHS if safe_mode else COMMON_PATHS
         # Rate-limit par hôte (item 8) : on espace les requêtes vers un même hôte.
         self.rate = rate or RateLimiter(min_interval=0.4)
+        self.timeout = timeout
+        # Les cibles de lab ont souvent un certificat auto-signé : la vérification
+        # est stricte par défaut, relâchée uniquement si l'appelant le demande.
+        self.verify_tls = verify_tls
 
     def should_run(self, ctx: Context) -> bool:
         return any(
@@ -114,16 +117,18 @@ class HttpEnum(Module):
             is_web = svc.name in ("http", "https", "http-proxy") or svc.port in (80, 443, 8080, 8443)
             if not is_web:
                 continue
-            guard(scope, svc.host)
+            # Le port est OBLIGATOIRE dans la garde : sans lui, `allowed_ports`
+            # du périmètre n'était pas appliqué (trou corrigé après audit).
+            guard(scope, svc.host, port=svc.port)
             scheme = "https" if (svc.name == "https" or svc.port in (443, 8443)) else "http"
             base = f"{scheme}://{svc.host}:{svc.port}/"
-            self._fingerprint(ctx, svc.host, base)
-            self._check_paths(ctx, svc.host, base)
+            self._fingerprint(ctx, svc.host, base, scope)
+            self._check_paths(ctx, svc.host, base, scope)
 
-    def _fingerprint(self, ctx: Context, host: str, base: str) -> None:
+    def _fingerprint(self, ctx: Context, host: str, base: str, scope: Scope | None = None) -> None:
         self.rate.wait(host)
         self.stealth.sleep()
-        status, headers, _ = self._get(base, head=True)
+        _, headers, _ = self._get(base, head=True, scope=scope)
         if headers is None:
             ctx.log(self.name, f"{base} injoignable — rien à signaler.")
             return
@@ -149,12 +154,14 @@ class HttpEnum(Module):
                 steps=[f"curl -sI {base}", "Observer l'absence des en-têtes listés."],
             ))
 
-    def _check_paths(self, ctx: Context, host: str, base: str) -> None:
+    def _check_paths(self, ctx: Context, host: str, base: str, scope: Scope | None = None) -> None:
         for path, desc, signature, sev in self.paths:
             self.rate.wait(host)
             self.stealth.sleep()
             url = base + path
-            status, _, body = self._get(url)
+            # Sans périmètre explicite (appel de test), on laisse `_get` décider :
+            # en production il refusera de sortir (fail-closed), jamais l'inverse.
+            status, _, body = self._get(url, scope=scope) if scope is not None else self._get(url)
             if status is None:
                 continue
 
@@ -207,17 +214,29 @@ class HttpEnum(Module):
                 ))
 
     # --- helper réseau unique -------------------------------------------- #
-    def _get(self, url: str, head: bool = False):
-        """Renvoie (status, headers_dict|None, body_str). Robuste aux erreurs réseau."""
+    def _get(self, url: str, head: bool = False, scope: Scope | None = None):
+        """Renvoie ``(status, headers_dict|None, body_str)``.
+
+        Le client réseau est :func:`core.net.scoped_request` : plus de
+        ``urlopen`` global, donc plus de redirection suivie hors périmètre.
+        En production ``scope`` est obligatoire : un helper réseau qui accepte de
+        fonctionner sans périmètre est précisément le trou qu'on vient de fermer.
+        La valeur par défaut n'existe que pour les tests qui remplacent ce helper.
+        """
+        if scope is None:
+            raise ValueError("_get() exige un périmètre non nul (fail-closed)")
+
         method = "HEAD" if head else "GET"
-        req = urllib.request.Request(url, method=method, headers={"User-Agent": "Mozilla/5.0"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                body = "" if head else resp.read(65536).decode("utf-8", "replace")
-                return resp.status, {k: v for k, v in resp.headers.items()}, body
-        except urllib.error.HTTPError as e:
-            body = "" if head else (e.read(65536).decode("utf-8", "replace") if e.fp else "")
-            hdrs = {k: v for k, v in e.headers.items()} if e.headers else {}
-            return e.code, hdrs, body
-        except Exception:  # noqa: BLE001 — injoignable / timeout / TLS
+            response = scoped_request(
+                scope, url, method=method, timeout=self.timeout,
+                retries=0, max_bytes=65536, verify_tls=self.verify_tls,
+            )
+        except ScopeViolation:
+            raise
+        except NetworkError:
             return None, None, ""
+
+        headers = dict(response.headers)
+        body = "" if head else response.text
+        return response.status, headers, body

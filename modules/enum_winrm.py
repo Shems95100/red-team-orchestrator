@@ -38,10 +38,11 @@ class WinRmEnum(Module):
         }
 
         for host in sorted(hosts):
-            guard(scope, host)
+            ports = sorted({svc.port for svc in ctx.all_services() if svc.host == host})
+            for port in ports:
+                guard(scope, host, port=port)
             self.stealth.sleep()
 
-            ports = sorted({svc.port for svc in ctx.all_services() if svc.host == host})
             winrm_ports = [p for p in ports if p in {5985, 5986}]
             rdp_ports = [p for p in ports if p in {3389}]
 
@@ -49,9 +50,9 @@ class WinRmEnum(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Windows Remote Management exposé",
-                        severity="high",
-                        confidence="firm",
+                        title="Windows Remote Management exposé (surface à vérifier)",
+                        severity="medium",
+                        confidence="tentative",  # port ouvert ≠ vulnérabilité
                         detail=(
                             "Des ports WinRM / WSMan sont visibles. Cette surface est particulièrement utile pour "
                             "l’authentification Windows ou la gestion distante dans un environnement d’entreprise."
@@ -100,9 +101,9 @@ class WinRmEnum(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Surface Windows d’accès distant élevée",
-                        severity="critical",
-                        confidence="firm",
+                        title="Surface Windows d’accès distant élevée (indice)",
+                        severity="medium",
+                        confidence="tentative",  # co-occurrence de ports, pas une preuve
                         detail=(
                             "WinRM + RDP sur la même cible indique une surface d’administration Windows très utile pour la "
                             "gestion, l’accès distant et les mouvements de privilèges dans un réseau d’entreprise."

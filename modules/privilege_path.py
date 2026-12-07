@@ -52,10 +52,12 @@ class PrivilegePath(Module):
 
     def run(self, ctx: Context, scope: Scope) -> None:
         for host in sorted(ctx.hosts):
-            guard(scope, host)
+            host_services_all = ctx.hosts[host].services
+            for port in sorted({svc.port for svc in host_services_all}):
+                guard(scope, host, port=port)
             self.stealth.sleep()
 
-            host_services = ctx.hosts[host].services
+            host_services = host_services_all
             domain_ports = sorted({svc.port for svc in host_services if svc.port in {88, 389, 636, 3268, 3269} or (svc.name or "").lower() in {"kerberos", "ldap", "ldaps"}})
             admin_ports = sorted({svc.port for svc in host_services if svc.port in {445, 5985, 5986, 3389} or (svc.name or "").lower() in {"microsoft-ds", "wsman", "winrm", "rdp"}})
 
@@ -65,9 +67,9 @@ class PrivilegePath(Module):
             ctx.add_finding(
                 Finding(
                     host=host,
-                    title="Chemin de privilège probable : surface AD + administration exposée",
-                    severity="critical",
-                    confidence="firm",
+                    title="Chemin de privilège hypothétique : annuaire + administration exposés",
+                    severity="medium",
+                    confidence="tentative",  # hypothèse issue de la corrélation de ports
                     detail=(
                         "Le système expose à la fois les services d’authentification / annuaire et les surfaces de administration "
                         "Windows. La corrélation de ces services suggère un chemin réaliste vers un accès privilégié dans un cadre "
@@ -93,9 +95,9 @@ class PrivilegePath(Module):
                 ctx.add_finding(
                     Finding(
                         host=host,
-                        title="Voie d’escalade probable via SMB / WinRM / administration distante",
-                        severity="high",
-                        confidence="firm",
+                        title="Voie d’escalade à qualifier via SMB / WinRM / administration distante",
+                        severity="low",
+                        confidence="tentative",
                         detail=(
                             "La présence simultanée de SMB et de services d’administration Windows augmente la probabilité d’une route "
                             "d’accès privilégié ou de mouvement latéral une fois la preuve de mission et l’autorisation vérifiées."

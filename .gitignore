@@ -2,16 +2,24 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 .venv/
 venv/
 
 # Sorties de mission
 rapport.*
+reports/
 *.log
+.coverage
+
+# Périmètre réel : jamais commité (voir scope.example.yaml / scope.lab.yaml)
+scope.yaml
+rto.yaml
 
 # Divers
 .DS_Store
 
-# NB : scope.yaml est fourni avec scanme.nmap.org (cible de test légale de Nmap).
-# Si tu y mets un jour un VRAI périmètre de mission, ne le committe pas.
+# NB : `scope.yaml` est ignoré par git. Deux modèles sont versionnés :
+#   - scope.example.yaml : squelette à copier pour une mission réelle ;
+#   - scope.lab.yaml     : périmètre du lab docker-compose (127.0.0.1).

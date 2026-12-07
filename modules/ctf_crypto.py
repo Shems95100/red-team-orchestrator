@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
+import contextlib
 import hashlib
 import re
-import codecs
 from pathlib import Path
 
 from core.context import Context, Finding
@@ -48,25 +49,19 @@ class CryptoTriage(Module):
 
     def _candidates(self, data: bytes) -> list[tuple[str, str]]:
         candidates: list[tuple[str, str]] = []
-        try:
+        with contextlib.suppress(UnicodeDecodeError):
             candidates.append(("plain", _text_candidate(data)))
-        except UnicodeDecodeError:
-            pass
 
         compact = b"".join(data.split())
         if compact and len(compact) % 4 == 0:
-            try:
+            with contextlib.suppress(binascii.Error, UnicodeDecodeError, ValueError):
                 decoded = base64.b64decode(compact, validate=True)
                 candidates.append(("base64", decoded.decode("utf-8", "strict")))
-            except (binascii.Error, UnicodeDecodeError, ValueError):
-                pass
 
         stripped = data.strip()
         if stripped and len(stripped) % 2 == 0 and re.fullmatch(rb"[0-9a-fA-F]+", stripped):
-            try:
+            with contextlib.suppress(UnicodeDecodeError, ValueError):
                 candidates.append(("hex", bytes.fromhex(stripped.decode("ascii")).decode("utf-8", "strict")))
-            except (UnicodeDecodeError, ValueError):
-                pass
 
         try:
             text = _text_candidate(data)

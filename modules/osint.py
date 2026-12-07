@@ -13,13 +13,14 @@ périmètre. Aucune énumération agressive de sous-domaines par force brute.
 
 from __future__ import annotations
 
+import logging
 import re
 import socket
-import urllib.error
-import urllib.request
 
+from core.config import Settings
 from core.context import Context, Finding
-from core.scope import Scope, guard, make_scoped_opener
+from core.net import NetworkError, scoped_request
+from core.scope import Scope, ScopeViolation, guard
 from modules.base import Module
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -34,11 +35,15 @@ class OsintRecon(Module):
     phase = "recon"
     attack_refs = ["T1591", "T1589", "T1596"]
 
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or Settings()
+
     def should_run(self, ctx: Context) -> bool:
         return bool(ctx.hosts)
 
     def run(self, ctx: Context, scope: Scope) -> None:
         for address in list(ctx.hosts.keys()):
+            # Pas de port : on ne fait ici qu'une résolution DNS, aucun paquet TCP.
             guard(scope, address)
             self._dns(ctx, address)
 
@@ -55,7 +60,7 @@ class OsintRecon(Module):
         # Résolution directe
         try:
             ips = sorted({info[4][0] for info in socket.getaddrinfo(address, None)})
-        except Exception:  # noqa: BLE001
+        except (socket.gaierror, OSError, UnicodeError):
             ips = []
         if ips:
             ctx.add_finding(Finding(
@@ -77,8 +82,9 @@ class OsintRecon(Module):
                         evidence=f"PTR {ip}", source_module=self.name,
                         steps=[f"nslookup {ip}"],
                     ))
-            except Exception:  # noqa: BLE001
-                pass
+            except (OSError, ValueError) as exc:
+                # PTR absent ou résolveur muet : information secondaire, pas une erreur.
+                logging.getLogger("rto").debug("PTR indisponible pour %s : %s", ip, exc)
 
     def _harvest(self, ctx: Context, host: str, url: str, scope: Scope) -> None:
         body = self._get(url, scope)
@@ -93,8 +99,9 @@ class OsintRecon(Module):
                 evidence=url, source_module=self.name, attack_refs=["T1589"],
                 steps=[f"curl -s {url}", "Extraire les adresses e-mail (utiles pour du spray/OSINT)."],
             ))
-        if SECRET_HINT_RE.search(body):
-            hint = SECRET_HINT_RE.search(body).group(0)
+        hint_match = SECRET_HINT_RE.search(body)
+        if hint_match:
+            hint = hint_match.group(0)
             ctx.add_finding(Finding(
                 host=host, title="Indice de secret exposé dans le contenu web",
                 severity="medium", confidence="tentative",
@@ -103,14 +110,15 @@ class OsintRecon(Module):
                 steps=[f"curl -s {url}", "Chercher les clés/API/secrets dans le HTML et le JS liés."],
             ))
 
-    def _get(self, url: str, scope: Scope):
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        scope.authorize_url(url)
-        opener = make_scoped_opener(scope)
+    def _get(self, url: str, scope: Scope) -> str:
+        """Récupère une page **dans le périmètre** (redirections vérifiées)."""
         try:
-            with opener.open(req, timeout=10) as resp:
-                return resp.read(200000).decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            return e.read(200000).decode("utf-8", "replace") if e.fp else ""
-        except Exception:  # noqa: BLE001
+            response = scoped_request(
+                scope, url,
+                timeout=self.settings.http_timeout,
+                max_bytes=self.settings.http_max_bytes,
+                retries=0,
+            )
+        except (NetworkError, ScopeViolation):
             return ""
+        return response.text

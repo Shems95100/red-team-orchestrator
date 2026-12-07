@@ -15,7 +15,7 @@ les findings en hypothèses "à confirmer" et de le consigner — honnête et s�
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 from core.context import Context
 from core.investigation import (
@@ -36,10 +36,10 @@ class InvestigationModule(Module):
 
     def __init__(
         self,
-        probes: Optional[Iterable[Probe]] = None,
-        budget: Optional[Budget] = None,
-        authorization: Optional[Authorization] = None,
-        proof: Optional[ProofPolicy] = None,
+        probes: Iterable[Probe] | None = None,
+        budget: Budget | None = None,
+        authorization: Authorization | None = None,
+        proof: ProofPolicy | None = None,
     ) -> None:
         self.probes = list(probes or [])
         self.budget = budget

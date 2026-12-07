@@ -32,8 +32,8 @@ import enum
 import itertools
 import re
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
 
 from core.context import Context, Finding
 from core.scope import Scope, ScopeViolation, guard
@@ -130,7 +130,7 @@ class DerivedHypothesis:
     """
     vuln_type: str
     title: str
-    target: Optional[str] = None            # par défaut : même cible que le parent
+    target: str | None = None            # par défaut : même cible que le parent
     preconditions: list[str] = field(default_factory=list)
     confidence: Confidence = Confidence.SCANNER_REPORTED
 
@@ -144,12 +144,12 @@ class Hypothesis:
     confidence: Confidence = Confidence.SCANNER_REPORTED
     impact: ImpactStatus = ImpactStatus.NONE
     preconditions: list[str] = field(default_factory=list)
-    parent_id: Optional[str] = None
+    parent_id: str | None = None
     depth: int = 0
     id: str = field(default_factory=lambda: _new_id("H"))
     # Cycle de vie
     open: bool = True
-    closed_reason: Optional[StopReason] = None
+    closed_reason: StopReason | None = None
     evidence: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -201,8 +201,8 @@ class TestRecord:
 class ProbeResult:
     """Ce qu'une probe renvoie au moteur après s'être exécutée."""
     outcome: ProbeOutcome
-    new_confidence: Optional[Confidence] = None   # None = laisser le moteur décider
-    impact: Optional[ImpactStatus] = None
+    new_confidence: Confidence | None = None   # None = laisser le moteur décider
+    impact: ImpactStatus | None = None
     evidence: str = ""
     derived: list[DerivedHypothesis] = field(default_factory=list)
     cost: int = 1
@@ -288,7 +288,7 @@ class Authorization:
     deux, l'action est refusée et le moteur s'arrête proprement sur la branche.
     """
     allowed: set[Risk] = field(default_factory=lambda: {Risk.SAFE})
-    approver: Optional[Callable[["Probe", "Hypothesis"], bool]] = None
+    approver: Callable[[Probe, Hypothesis], bool] | None = None
 
     def permits(self, probe: Probe, hyp: Hypothesis) -> bool:
         if probe.risk in self.allowed:
@@ -296,7 +296,7 @@ class Authorization:
         if self.approver is not None:
             try:
                 return bool(self.approver(probe, hyp))
-            except Exception:  # noqa: BLE001 — un approver qui plante = refus
+            except Exception:
                 return False
         return False
 
@@ -397,9 +397,9 @@ class InvestigationEngine:
         self,
         scope: Scope,
         probes: Iterable[Probe],
-        budget: Optional[Budget] = None,
-        authorization: Optional[Authorization] = None,
-        proof: Optional[ProofPolicy] = None,
+        budget: Budget | None = None,
+        authorization: Authorization | None = None,
+        proof: ProofPolicy | None = None,
     ) -> None:
         self.scope = scope
         self.probes = list(probes)
@@ -442,7 +442,7 @@ class InvestigationEngine:
 
         ctx.log("investigation", f"Démarrage : {len(seeds)} hypothèse(s) d'amorce.")
 
-        stop: Optional[StopReason] = None
+        stop: StopReason | None = None
         while stop is None:
             # Garde-fous ultimes : temps et budget.
             if self.budget.time_exhausted():
@@ -495,7 +495,7 @@ class InvestigationEngine:
                 hyp.closed_reason = StopReason.SCOPE_BLOCKED
                 hyp.notes.append(f"Hors périmètre (probe) : {e}")
                 continue
-            except Exception as e:  # noqa: BLE001 — une probe qui plante ne tue pas la mission
+            except Exception as e:
                 result = ProbeResult(ProbeOutcome.BLOCKED, note=f"erreur: {e!r}")
 
             self.budget.spend(result.cost)
@@ -527,7 +527,7 @@ class InvestigationEngine:
 
         report = InvestigationReport(graph=graph, stop_reason=stop, notes=notes)
         # On expose le graphe pour le rapport (JSON/MD/HTML). Voir investigation_module.
-        setattr(ctx, "investigation", report.to_dict())
+        ctx.investigation = report.to_dict()
         ctx.log("investigation", f"Arrêt : {stop.value} — {graph.summary()}")
         return report
 
@@ -538,7 +538,7 @@ class InvestigationEngine:
         ctx: Context,
         executed: set[tuple[str, str]],
         gated: set[tuple[str, str]],
-    ) -> Optional[tuple[Hypothesis, Probe]]:
+    ) -> tuple[Hypothesis, Probe] | None:
         """Choisit le prochain couple (hypothèse, probe) à jouer.
 
         Priorité : les hypothèses les plus proches d'être prouvées d'abord

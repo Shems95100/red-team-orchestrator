@@ -14,12 +14,11 @@ aucune exploitation : il lit des pages et signale ce qui ressemble à un flag ou
 from __future__ import annotations
 
 import re
-import urllib.error
-import urllib.request
 from html.parser import HTMLParser
 
 from core.context import Context, Finding
-from core.scope import Scope, guard, make_scoped_opener
+from core.net import NetworkError, scoped_request
+from core.scope import Scope, ScopeViolation, guard
 from modules.base import Module
 from modules.ctf_patterns import build_flag_pattern
 
@@ -177,14 +176,9 @@ class WebCtf(Module):
         return list(dict.fromkeys(flags))
 
     def _get(self, scope: Scope, url: str):
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        scope.authorize_url(url)
-        opener = make_scoped_opener(scope)
+        """Lecture d'une page **dans le périmètre** (redirections vérifiées)."""
         try:
-            with opener.open(req, timeout=10) as resp:
-                return resp.status, {k: v for k, v in resp.headers.items()}, resp.read(200000).decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            body = e.read(200000).decode("utf-8", "replace") if e.fp else ""
-            return e.code, ({k: v for k, v in e.headers.items()} if e.headers else {}), body
-        except Exception:  # noqa: BLE001
+            response = scoped_request(scope, url, retries=0)
+        except (NetworkError, ScopeViolation):
             return None, None, ""
+        return response.status, dict(response.headers), response.text

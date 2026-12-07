@@ -5,20 +5,35 @@ Le PDF est généré DIRECTEMENT depuis les données structurées du Context
 (pas en parsant le Markdown) : plus robuste, et mise en page maîtrisée.
 C'est le livrable "à rendre / imprimer" pour la soutenance.
 
+Les chiffres et conclusions proviennent des mêmes fonctions que le Markdown et
+le HTML (:mod:`core.reporting`), donc les trois formats restent cohérents.
+
 Dépendance : fpdf2  (pip install fpdf2). Si absente, le module le signale
 proprement et on se rabat sur le HTML (imprimable en PDF depuis le navigateur).
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from core.attack import describe
 from core.context import Context
 from core.reporting import (
-    CONF_LABEL, SEV_LABEL, SEV_ORDER, _authorization_details,
-    _finding_report_fields, _risk_score,
+    CONF_LABEL,
+    PRIORITY_LABEL,
+    SEV_LABEL,
+    SEV_ORDER,
+    _authorization_details,
+    _finding_evidence,
+    _finding_report_fields,
+    _finding_steps,
+    _risk_score,
+    ensure_analysis,
+    executive_paragraphs,
+    path_rows,
+    remediation_rows,
+    risk_rows,
 )
 from core.scope import Scope
 
@@ -42,6 +57,13 @@ def _latin1(text: str) -> str:
     return text.encode("latin-1", "replace").decode("latin-1")
 
 
+def _row(pdf, cells: list[tuple[float, str]], height: float = 5) -> None:
+    """Écrit une ligne de tableau (largeur, texte) et revient à la marge."""
+    for width, text in cells:
+        pdf.cell(width, height, _latin1(text), border=0)
+    pdf.ln(height)
+
+
 def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = None,
                  scope: Scope | None = None) -> Path | None:
     try:
@@ -49,9 +71,10 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
     except ImportError:
         return None  # fpdf2 absent — l'appelant se rabattra sur le HTML
 
+    ensure_analysis(ctx, scope)
     out = Path(out_path)
     score, label = _risk_score(ctx)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -67,15 +90,34 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
     pdf.set_text_color(0)
     pdf.ln(4)
 
+    # Score de risque par cible
+    _h2(pdf, "Score de risque par cible")
+    rows = risk_rows(ctx)
+    if rows:
+        pdf.set_font("Helvetica", "B", 10)
+        _row(pdf, [(50, "Cible"), (18, "Score"), (30, "Niveau"),
+                   (22, "Potentiel"), (30, "Constats"), (20, "CVSS")])
+        pdf.set_font("Helvetica", "", 9)
+        for row in rows:
+            _row(pdf, [
+                (50, str(row["host"])[:30]),
+                (18, f"{row['score']:.0f}/100"),
+                (30, str(row["label"])),
+                (22, f"{row['potential']:.0f}"),
+                (30, f"{row['findings']} ({row['critical']}/{row['high']})"),
+                (20, f"{row['max_cvss']:.1f}"),
+            ])
+        pdf.ln(2)
+    pdf.set_font("Helvetica", "B", 11)
+    _mc(pdf, 6, _latin1(f"Score global de la mission : {score}/100 ({label})"))
+    pdf.ln(2)
+
     # Résumé exécutif
     _h2(pdf, "Resume executif")
-    pdf.set_font("Helvetica", "", 11)
-    _mc(pdf, 6, _latin1(
-        f"La mission a couvert {len(ctx.hosts)} hote(s) et identifie "
-        f"{len(ctx.all_services())} service(s) expose(s), donnant lieu a "
-        f"{len(ctx.findings)} finding(s). Score de risque global : {score}/100 ({label})."
-    ))
-    pdf.ln(2)
+    pdf.set_font("Helvetica", "", 10)
+    for paragraph in executive_paragraphs(ctx):
+        _mc(pdf, 5, _latin1(paragraph))
+        pdf.ln(1)
 
     _h2(pdf, "Autorisation et perimetre")
     pdf.set_font("Helvetica", "", 10)
@@ -110,10 +152,12 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
         _mc(pdf, 5, _latin1(f"Hote : {f.host}  |  Confiance : {CONF_LABEL.get(f.confidence, f.confidence)}"))
         if detail:
             _mc(pdf, 5, _latin1(f"Detail : {detail}"))
-        if f.evidence:
-            _mc(pdf, 5, _latin1(f"Preuve : {f.evidence}"))
-        if f.steps:
-            _mc(pdf, 5, _latin1("Reproduction : " + " -> ".join(f.steps)))
+        evidence = _finding_evidence(f)
+        if evidence:
+            _mc(pdf, 5, _latin1(f"Preuve : {evidence}"))
+        steps = _finding_steps(f)
+        if steps:
+            _mc(pdf, 5, _latin1("Reproduction : " + " -> ".join(steps)))
         if f.attack_refs:
             _mc(pdf, 5, _latin1("MITRE ATT&CK : " + " ; ".join(describe(t) for t in f.attack_refs)))
         if remediation:
@@ -122,6 +166,41 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             _mc(pdf, 5, _latin1(f"Remediation : {remediation}"))
             pdf.set_text_color(0)
         pdf.ln(2)
+
+    # Chemins d'attaque
+    paths = path_rows(ctx)
+    if paths:
+        _h2(pdf, "Chemins d'attaque probables")
+        pdf.set_font("Helvetica", "", 9)
+        for index, row in enumerate(paths, start=1):
+            _mc(pdf, 5, _latin1(
+                f"{index}. {row['name']} - probabilite {row['probability']}%, "
+                f"impact CVSS {row['impact']:.1f}, criticite {row['score']:.1f}/10"
+            ))
+        pdf.ln(2)
+
+    # Plan de remédiation
+    _h2(pdf, "Plan de remediation (Blue Team)")
+    items = remediation_rows(ctx)
+    if not items:
+        pdf.set_font("Helvetica", "", 10)
+        _mc(pdf, 5, _latin1("Aucune action de correction n'a pu etre deduite des constats."))
+    for priority in ("P1", "P2", "P3", "P4"):
+        subset = [row for row in items if row["priority"] == priority]
+        if not subset:
+            continue
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_text_color(*SEV_RGB.get("critical" if priority == "P1" else "high", (51, 65, 85)))
+        _mc(pdf, 6, _latin1(PRIORITY_LABEL[priority]))
+        pdf.set_text_color(0)
+        pdf.set_font("Helvetica", "", 9)
+        for row in subset:
+            targets = ", ".join(row["targets"]) or "-"
+            controls = ", ".join(row["controls"]) or "-"
+            _mc(pdf, 5, _latin1(f"- {row['title']} [{row['severity_label']}] cibles: {targets}"))
+            _mc(pdf, 5, _latin1(f"  Action: {row['action']}"))
+            _mc(pdf, 5, _latin1(f"  Verification: {row['verification']}  |  Referentiels: {controls}"))
+        pdf.ln(1)
 
     pdf.output(str(out))
     return out

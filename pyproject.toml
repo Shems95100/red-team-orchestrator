@@ -1,0 +1,102 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "red-team-orchestrator"
+version = "2.0.0"
+description = "Orchestrateur de pentest automatisé : reconnaissance, raisonnement, exploitation contrôlée et rapport Blue Team."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Shems" }]
+keywords = ["pentest", "red-team", "security", "nmap", "mitre-attack", "cve", "blue-team"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+]
+dependencies = [
+    "PyYAML>=6.0",
+    "fpdf2>=2.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+rto = "main:main"
+
+[tool.setuptools]
+py-modules = ["main", "gui"]
+packages = ["core", "modules"]
+
+# --------------------------------------------------------------------------- #
+# Lint : socle exigeant mais tenable sur du code existant.
+# --------------------------------------------------------------------------- #
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+exclude = [".git", ".venv", "venv", "__pycache__", "reports"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "S", "RUF"]
+ignore = [
+    # Constantes de classe (listes d'IDs ATT&CK, chemins…) : mutables en théorie,
+    # jamais modifiées en pratique. Les annoter ClassVar partout n'apporte rien.
+    "RUF012",
+    # Largeur de ligne : gérée par le formateur, pas par le linter.
+    "E501",
+    # Typographie française : apostrophes courbes et guillemets sont volontaires.
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    # subprocess est TOUJOURS appelé avec une liste d'arguments (jamais shell=True) :
+    # le risque d'injection de commande est écarté par construction.
+    "S603",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = [
+    "S101",   # assert : c'est le principe d'un test
+    "S105",   # chaînes type "password" dans les fixtures
+    "S106",
+    "B017",   # certains tests historiques vérifient qu'une exception est levée
+    "RUF059", # variables dépliées non utilisées dans les fixtures
+    "SIM117",
+]
+# L'interface graphique manipule des chemins locaux : les règles "security"
+# (S) y produisent surtout du bruit (subprocess, chemins utilisateur).
+"gui.py" = ["S"]
+# Scripts historiques conservés pour référence (hors flux principal) :
+# `ctf_crypto.py` à la racine doublonne `modules/ctf_crypto.py`, et
+# `demo_dc_detection.py` est une démo manuelle. On ne les réécrit pas.
+"ctf_crypto.py" = ["S110", "SIM115", "E741"]
+"demo_dc_detection.py" = ["UP031"]
+
+# --------------------------------------------------------------------------- #
+# Tests
+# --------------------------------------------------------------------------- #
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+pythonpath = ["."]
+
+[tool.coverage.run]
+source = ["core"]
+omit = ["core/__init__.py"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+]

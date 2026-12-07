@@ -9,9 +9,11 @@ adaptatif que tu mets en avant à l'oral : "le bot découvre, puis décide".
 
 from __future__ import annotations
 
+import time
+
 from core.context import Context
 from core.scope import Scope, ScopeViolation
-from modules.base import Module, PHASE_ORDER
+from modules.base import PHASE_ORDER, Module
 
 
 class Engine:
@@ -33,10 +35,12 @@ class Engine:
             print("  [engine] Aucune cible dans le périmètre. Vérifie scope.yaml.")
             return ctx
 
-        for t in valid:
-            ctx.add_host(t if _looks_like_ip(t) else t, hostname="" if _looks_like_ip(t) else t)
+        for target in valid:
+            # Une IP n'a pas de hostname ; un nom d'hôte sert les deux.
+            ctx.add_host(target, hostname="" if _looks_like_ip(target) else target)
 
         ctx.log("engine", f"Démarrage mission sur {len(valid)} cible(s) : {', '.join(valid)}")
+        started = time.monotonic()
 
         # On déroule phase par phase. Une interruption (Ctrl+C) reste propre :
         # on arrête le travail en cours mais on génère quand même le rapport partiel.
@@ -48,6 +52,7 @@ class Engine:
                 if not phase_modules:
                     continue
                 ctx.log("engine", f"=== Phase : {phase} ===")
+                phase_started = time.monotonic()
                 for module in phase_modules:
                     try:
                         if not module.is_active():
@@ -64,23 +69,24 @@ class Engine:
                             ctx.log("engine", f"(module '{module.name}' sans objet, ignoré)")
                     except ScopeViolation as e:
                         ctx.log("engine", f"REFUS périmètre dans '{module.name}' : {e}")
-                    except Exception as e:  # noqa: BLE001 — un module ne doit pas tuer la mission
+                    except Exception as e:
                         ctx.log("engine", f"Erreur dans '{module.name}' : {e!r}")
+                ctx.log("engine", f"=== Fin phase {phase} ({time.monotonic() - phase_started:.1f}s) ===")
         except KeyboardInterrupt:
             ctx.log("engine", "Interruption (Ctrl+C) — arrêt propre, génération du rapport partiel.")
 
         # Phase report : toujours jouée, même après interruption.
         self._run_reports(ctx)
-        ctx.log("engine", "Mission terminée.")
+        ctx.log("engine", f"Mission terminée en {time.monotonic() - started:.1f}s.")
         return ctx
 
     def _run_reports(self, ctx: Context) -> None:
         for module in [m for m in self.modules if m.phase == "report"]:
             try:
-                ctx.log("engine", f"=== Phase : report ===")
+                ctx.log("engine", "=== Phase : report ===")
                 ctx.log("engine", f"-> module '{module.name}'")
                 module.run(ctx, self.scope)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 ctx.log("engine", f"Erreur dans le reporting '{module.name}' : {e!r}")
 
 

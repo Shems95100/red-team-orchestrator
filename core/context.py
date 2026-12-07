@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Any
 
 # Logger du framework. Sans configuration (usage en bibliothèque / tests), les
 # messages INFO restent silencieux ; main.py le configure pour la CLI.
@@ -55,7 +56,7 @@ class Finding:
     confidence: str = "tentative"
     # Étapes de reproduction (item 7 : un finding sérieux est reproductible)
     steps: list[str] = field(default_factory=list)
-    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 @dataclass
@@ -68,12 +69,27 @@ class Host:
 
 @dataclass
 class Context:
-    """État global transmis à toutes les phases."""
+    """État global transmis à toutes les phases.
+
+    Les attributs ``reasoning``, ``risk``, ``remediation`` et ``investigation``
+    sont des objets produits en aval (raisonneur, scoring, plan Blue Team). Ils
+    sont typés ``Any`` pour éviter un import circulaire entre ``core.context``
+    et les modules qui les construisent : le contexte est un *porteur d'état*,
+    pas le propriétaire de la logique.
+    """
 
     hosts: dict[str, Host] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     # Journal horodaté de toute la kill chain — c'est ton futur rapport.
     timeline: list[dict] = field(default_factory=list)
+    #: Résultat du raisonneur (hypothèses, chemins, plan) — voir core.reasoning.
+    reasoning: Any = None
+    #: Évaluation de risque par cible — voir core.scoring.
+    risk: Any = None
+    #: Plan de remédiation — voir core.remediation.
+    remediation: Any = None
+    #: Rapport d'investigation (compatibilité historique).
+    investigation: Any = None
 
     def add_host(self, address: str, **kw) -> Host:
         host = self.hosts.get(address)
@@ -88,7 +104,7 @@ class Context:
 
     def log(self, module: str, message: str) -> None:
         entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
             "module": module,
             "message": message,
         }

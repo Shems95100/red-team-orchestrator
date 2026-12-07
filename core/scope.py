@@ -31,15 +31,15 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import ssl
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import yaml
-
 
 # Type d'un résolveur DNS injectable (facilite les tests sans réseau).
 Resolver = Callable[[str], list[str]]
@@ -84,13 +84,13 @@ class Scope:
     # DoS / flood : interdit par défaut, et on le laisse interdit.
     allow_dos: bool = False
     # Résolveur injectable (défaut : DNS système). Mis à part pour les tests.
-    resolver: Optional[Resolver] = None
+    resolver: Resolver | None = None
 
     # ------------------------------------------------------------------ #
     # Chargement
     # ------------------------------------------------------------------ #
     @classmethod
-    def from_file(cls, path: str | Path) -> "Scope":
+    def from_file(cls, path: str | Path) -> Scope:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
 
         def _nets(key: str) -> list[ipaddress._BaseNetwork]:
@@ -139,11 +139,11 @@ class Scope:
     def deny_reason(
         self,
         target: str,
-        port: Optional[int] = None,
+        port: int | None = None,
         proto: str = "tcp",
         *,
-        resolve: Optional[bool] = None,
-    ) -> Optional[str]:
+        resolve: bool | None = None,
+    ) -> str | None:
         """Renvoie la raison du refus, ou None si l'action est autorisée."""
         target = target.strip().lower()
         proto = proto.strip().lower()
@@ -177,7 +177,7 @@ class Scope:
             resolver = self.resolver or _default_resolver
             try:
                 ips = resolver(target)
-            except Exception as e:  # noqa: BLE001 — DNS KO = refus (fail-closed)
+            except Exception as e:
                 return f"résolution DNS impossible pour {target} ({e!r}) — refus par sécurité"
             if not ips:
                 return f"aucune IP résolue pour {target}"
@@ -194,10 +194,10 @@ class Scope:
     def authorize(
         self,
         target: str,
-        port: Optional[int] = None,
+        port: int | None = None,
         proto: str = "tcp",
         *,
-        resolve: Optional[bool] = None,
+        resolve: bool | None = None,
     ) -> bool:
         """Autorise l'action ou lève ScopeViolation avec un motif explicite."""
         reason = self.deny_reason(target, port, proto, resolve=resolve)
@@ -205,13 +205,13 @@ class Scope:
             raise ScopeViolation(reason)
         return True
 
-    def is_authorized(self, target: str, port: Optional[int] = None, proto: str = "tcp") -> bool:
+    def is_authorized(self, target: str, port: int | None = None, proto: str = "tcp") -> bool:
         return self.deny_reason(target, port, proto) is None
 
     # ------------------------------------------------------------------ #
     # URL & redirections
     # ------------------------------------------------------------------ #
-    def authorize_url(self, url: str, *, resolve: Optional[bool] = None) -> bool:
+    def authorize_url(self, url: str, *, resolve: bool | None = None) -> bool:
         """Autorise une URL complète (schéma + hôte + port). Lève sinon."""
         p = urlparse(url)
         scheme = (p.scheme or "").lower()
@@ -223,7 +223,7 @@ class Scope:
         port = p.port or (443 if scheme == "https" else 80)
         return self.authorize(host, port=port, proto="tcp", resolve=resolve)
 
-    def validate_redirect(self, to_url: str, *, resolve: Optional[bool] = None) -> bool:
+    def validate_redirect(self, to_url: str, *, resolve: bool | None = None) -> bool:
         """À appeler AVANT de suivre une redirection : refuse une 3xx hors périmètre."""
         return self.authorize_url(to_url, resolve=resolve)
 
@@ -236,7 +236,7 @@ class Scope:
     def _ip_excluded(self, addr: ipaddress._BaseAddress) -> bool:
         return any(addr in net for net in self.excluded_networks)
 
-    def _resolved_ip_reason(self, addr: ipaddress._BaseAddress) -> Optional[str]:
+    def _resolved_ip_reason(self, addr: ipaddress._BaseAddress) -> str | None:
         """Motif de refus d'une IP RÉSOLUE (anti-rebinding), ou None si OK."""
         if self._ip_excluded(addr):
             return "IP résolue exclue"
@@ -256,7 +256,7 @@ class Scope:
 # --------------------------------------------------------------------------- #
 # Garde historique (conservée) + ouverture HTTP respectant le périmètre
 # --------------------------------------------------------------------------- #
-def guard(scope: Scope, target: str, port: Optional[int] = None, proto: str = "tcp") -> None:
+def guard(scope: Scope, target: str, port: int | None = None, proto: str = "tcp") -> None:
     """Garde à appeler en tête de chaque action active.
 
     Rétrocompatible : `guard(scope, cible)` fonctionne comme avant. En
@@ -278,15 +278,37 @@ class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
         except ScopeViolation as e:
             raise urllib.error.HTTPError(
                 newurl, code, f"redirection hors périmètre refusée : {e}", headers, fp
-            )
+            ) from e
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def make_scoped_opener(scope: Scope) -> urllib.request.OpenerDirector:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ne suit aucune redirection (renvoie la réponse 3xx telle quelle)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def make_scoped_opener(
+    scope: Scope,
+    ssl_context: ssl.SSLContext | None = None,
+    *,
+    follow_redirects: bool = True,
+) -> urllib.request.OpenerDirector:
     """Construit un opener urllib qui bloque les redirections hors périmètre.
 
     Usage dans un module HTTP :
         opener = make_scoped_opener(scope)
         resp = opener.open(req, timeout=10)   # une 302 hors scope lève HTTPError
+
+    ``ssl_context`` permet de tester un laboratoire à certificat auto-signé
+    **sans** désactiver la vérification par défaut pour tout le framework :
+    seul l'appelant qui le demande explicitement obtient un contexte permissif.
     """
-    return urllib.request.build_opener(_ScopedRedirectHandler(scope))
+    redirect_handler: urllib.request.BaseHandler = (
+        _ScopedRedirectHandler(scope) if follow_redirects else _NoRedirectHandler()
+    )
+    handlers: list[urllib.request.BaseHandler] = [redirect_handler]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    return urllib.request.build_opener(*handlers)

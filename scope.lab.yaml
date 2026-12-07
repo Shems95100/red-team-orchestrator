@@ -1,0 +1,45 @@
+# ---------------------------------------------------------------------------
+# Périmètre du LAB de démonstration (docker-compose.yml).
+#
+# Ce fichier n'autorise QUE la boucle locale et les ports publiés par le lab.
+# Il ne doit jamais être utilisé pour une mission réelle : pour cela, copie
+# `scope.example.yaml` vers `scope.yaml` (ignoré par git) et décris le
+# périmètre écrit de ton client.
+# ---------------------------------------------------------------------------
+
+hosts: []
+
+# Le lab est joint via les ports publiés sur 127.0.0.1 par docker compose.
+networks:
+  - "127.0.0.1/32"
+
+allowed_ports:
+  - 80     # DVWA (port interne, si publication directe)
+  - 8080   # DVWA (port publié par défaut)
+  - 3000   # OWASP Juice Shop
+  # Profil optionnel « metasploitable » (docker compose --profile metasploitable)
+  - 2121   # FTP
+  - 2222   # SSH
+  - 8022   # HTTP applicatif
+  - 3307   # MySQL
+  - 5433   # PostgreSQL
+  - 8181   # Tomcat
+
+allowed_protocols:
+  - tcp
+
+allowed_schemes:
+  - http
+  - https
+
+# Un nom d'hôte autorisé doit résoudre dans les réseaux ci-dessus.
+enforce_resolved_scope: true
+
+# Aucune action destructive, même sur le lab.
+allow_dos: false
+
+# Exclusions de sécurité (défense en profondeur : jamais de metadata cloud).
+excluded_hosts:
+  - metadata.google.internal
+excluded_networks:
+  - "169.254.0.0/16"

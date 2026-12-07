@@ -5,17 +5,38 @@ Le rapport, c'est ce qui rapporte le plus de points à l'oral ET ce qui aide ta
 blue team à apprendre : toute la kill chain horodatée + les findings triés par
 criticité + des recommandations. On sort du Markdown (lisible, versionnable,
 convertible en PDF).
+
+Depuis la v2, le rapport n'est plus une simple liste de constats :
+
+* il ouvre sur le **score de risque par cible** (méthode explicite, pas un
+  chiffre magique) ;
+* il contient un **résumé exécutif** lisible par un décideur non technique ;
+* il expose les **chemins d'attaque déduits** et le **raisonnement** qui y mène
+  (« comment le bot a décidé »), pour que chaque conclusion soit défendable ;
+* il propose un **plan de remédiation** priorisé P1→P4 avec SLA, référentiels
+  CIS/ANSSI et procédure de vérification ;
+* il **masque les identifiants** dans tous les formats de sortie.
+
+Le Markdown, le JSON, le HTML et le PDF partagent les mêmes fonctions de
+présentation (:func:`executive_paragraphs`, :func:`risk_rows`, …) : les quatre
+formats ne peuvent donc pas raconter des choses différentes.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from core.attack import describe
-from core.context import Context
+from core.context import Context, Finding
+from core.reasoning import ReasoningResult, reason
+from core.redact import redact_finding_fields, redact_text
+from core.remediation import RemediationPlan
+from core.remediation import build as build_remediation
 from core.scope import Scope
+from core.scoring import RiskAssessment, assess
 
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SEV_LABEL = {
@@ -25,7 +46,7 @@ SEV_LABEL = {
     "low": "FAIBLE",
     "info": "INFO",
 }
-# Poids pour le score de risque global (0-100).
+# Poids pour le score de risque legacy (0-100) : conservé pour compatibilité.
 SEV_WEIGHT = {"critical": 40, "high": 25, "medium": 10, "low": 3, "info": 0}
 CONF_LABEL = {
     "confirmed": "CONFIRMÉ (test reproductible)",
@@ -33,10 +54,68 @@ CONF_LABEL = {
     "tentative": "À VÉRIFIER (indice, non confirmé)",
     "scanner": "SIGNALÉ PAR SCANNER (non vérifié)",
 }
+PRIORITY_LABEL = {
+    "P1": "P1 — immédiat (sous 72 h)",
+    "P2": "P2 — élevé (sous 30 jours)",
+    "P3": "P3 — planifié (sous 90 jours)",
+    "P4": "P4 — durcissement continu (sous 6 mois)",
+}
+STATUS_LABEL = {
+    "confirmed": "confirmée",
+    "supported": "appuyée",
+    "open": "ouverte",
+    "refuted": "réfutée",
+}
+
+
+# --------------------------------------------------------------------------- #
+# Analyse : raisonnement, scoring, remédiation
+# --------------------------------------------------------------------------- #
+def ensure_analysis(ctx: Context, scope: Scope | None = None) -> None:
+    """Calcule (une seule fois) raisonnement, scoring et plan de remédiation.
+
+    Idempotent : si ``AiPlanner`` a déjà rempli ``ctx.reasoning`` pendant la
+    mission, on ne recalcule rien — le rapport doit refléter ce que le bot a
+    réellement décidé, pas une analyse refaite après coup.
+    """
+    if getattr(ctx, "reasoning", None) is None:
+        try:
+            ctx.reasoning = reason(ctx, scope)
+        except Exception as exc:
+            ctx.log("report", f"Raisonnement indisponible : {exc!r}")
+            ctx.reasoning = ReasoningResult()
+
+    if getattr(ctx, "risk", None) is None:
+        try:
+            ctx.risk = assess(ctx, ctx.reasoning)
+        except Exception as exc:
+            ctx.log("report", f"Scoring indisponible : {exc!r}")
+            ctx.risk = None
+
+    if getattr(ctx, "remediation", None) is None:
+        try:
+            ctx.remediation = build_remediation(ctx, ctx.reasoning)
+        except Exception as exc:
+            ctx.log("report", f"Plan de remédiation indisponible : {exc!r}")
+            ctx.remediation = None
+
+
+def _severity_counts(ctx: Context) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for finding in ctx.findings:
+        counts[finding.severity] = counts.get(finding.severity, 0) + 1
+    return counts
 
 
 def _risk_score(ctx: Context) -> tuple[int, str]:
-    """Score de risque 0-100 + libellé, à partir des findings."""
+    """Score de risque global 0-100 + libellé.
+
+    Utilise le scoring pondéré quand il a déjà été calculé ; sinon retombe sur
+    la somme historique des sévérités (compatibilité des appels anciens).
+    """
+    assessment = getattr(ctx, "risk", None)
+    if isinstance(assessment, RiskAssessment):
+        return round(assessment.score), assessment.label
     raw = sum(SEV_WEIGHT.get(f.severity, 0) for f in ctx.findings)
     score = min(100, raw)
     if score >= 70:
@@ -52,30 +131,195 @@ def _risk_score(ctx: Context) -> tuple[int, str]:
     return score, label
 
 
-def _executive_summary(ctx: Context) -> list[str]:
-    """Résumé exécutif en prose — la page 1 d'un rapport de pentest pro."""
-    score, label = _risk_score(ctx)
-    counts: dict[str, int] = {}
-    for f in ctx.findings:
-        counts[f.severity] = counts.get(f.severity, 0) + 1
-    crit_high = counts.get("critical", 0) + counts.get("high", 0)
+# --------------------------------------------------------------------------- #
+# Vues partagées par les quatre formats de rapport
+# --------------------------------------------------------------------------- #
+def executive_paragraphs(ctx: Context) -> list[str]:
+    """Synthèse non technique (texte brut, sans balisage).
 
-    lines = ["## Résumé exécutif", ""]
-    lines.append(
-        f"La mission a couvert **{len(ctx.hosts)} hôte(s)** et identifié "
-        f"**{len(ctx.all_services())} service(s)** exposé(s), donnant lieu à "
-        f"**{len(ctx.findings)} finding(s)**."
+    Chaque phrase est adossée à une donnée du contexte : aucun chiffre ni
+    conclusion n'est inventé. Quand il n'y a rien à dire, on le dit.
+    """
+    paragraphs: list[str] = []
+    if not ctx.hosts:
+        return ["La mission n'a analysé aucune cible : aucun constat ne peut être produit."]
+
+    counts = _severity_counts(ctx)
+    paragraphs.append(
+        f"Cette mission a analysé {len(ctx.hosts)} cible(s) et "
+        f"{len(ctx.all_services())} service(s) joignable(s). Elle a produit "
+        f"{len(ctx.findings)} constat(s), dont {counts.get('critical', 0)} critique(s) "
+        f"et {counts.get('high', 0)} de gravité élevée."
     )
-    if crit_high:
-        lines.append(
-            f"On relève **{crit_high} vulnérabilité(s) de criticité élevée ou "
-            f"critique** nécessitant une action prioritaire."
+
+    assessment = getattr(ctx, "risk", None)
+    if isinstance(assessment, RiskAssessment) and assessment.hosts:
+        top = assessment.top_host
+        if assessment.score <= 0 or top is None:
+            paragraphs.append(
+                "Aucune vulnérabilité démontrée n'a été identifiée sur le périmètre "
+                "testé. Ce résultat décrit uniquement les contrôles réellement "
+                "exécutés : il ne prouve pas l'absence de faille, notamment sur les "
+                "surfaces non couvertes (applicatif authentifié, systèmes hors périmètre)."
+            )
+        else:
+            paragraphs.append(
+                f"Le niveau de risque global est {assessment.label} "
+                f"({assessment.score:.0f}/100). La cible la plus exposée est "
+                f"{top.host} avec {top.score:.0f}/100 ({top.label}), "
+                f"{top.findings} constat(s) dont {top.critical} critique(s) ; "
+                f"son risque potentiel, hypothèses non encore vérifiées incluses, "
+                f"atteint {top.potential:.0f}/100."
+            )
+
+    plan = getattr(ctx, "remediation", None)
+    if isinstance(plan, RemediationPlan) and plan.items:
+        stats = plan.stats
+        summary = (
+            f"Le plan de correction comporte {stats['total']} action(s) "
+            f"(P1 {stats['P1']}, P2 {stats['P2']}, P3 {stats['P3']}, P4 {stats['P4']}) "
+            f"et couvre {stats['targets']} cible(s)."
         )
-    else:
-        lines.append("Aucune vulnérabilité de criticité élevée n'a été relevée.")
-    lines.append(f"**Score de risque global : {score}/100 ({label}).**")
-    lines.append("")
-    return lines
+        if stats["quick_wins"]:
+            summary += (
+                f" {stats['quick_wins']} correctif(s) rapide(s) allient fort impact "
+                "et faible effort : ils sont rentables à traiter en premier."
+            )
+        paragraphs.append(summary)
+        p1 = plan.by_priority("P1")
+        if p1:
+            # Un constat prouvé passe avant une hypothèse : on relie chaque action
+            # aux findings qu'elle corrige et on privilégie ceux de confiance
+            # élevée (« confirmed »/« firm »).
+            proven_titles = {
+                f.title for f in ctx.findings if f.confidence in {"confirmed", "firm"}
+            }
+            proven = [item for item in p1 if proven_titles.intersection(item.findings)]
+            first = (proven or p1)[0]
+            paragraphs.append(
+                f"Priorité immédiate ({first.sla_label}) : « {first.title} » sur "
+                f"{', '.join(sorted(set(first.targets))[:3])}. "
+                "Tant que ce point n'est pas corrigé, les autres actions ne réduisent "
+                "pas le risque principal."
+            )
+    elif ctx.findings:
+        paragraphs.append(
+            "Aucun plan de remédiation n'a pu être produit : les constats restent à "
+            "traiter manuellement selon leur criticité."
+        )
+
+    paragraphs.append(
+        "Les tests destructifs (déni de service, arrêt de service, exfiltration de "
+        "données) ne font pas partie des actions exécutées par ce rapport ; les "
+        "constats « à vérifier » ne sont pas des vulnérabilités confirmées."
+    )
+    return paragraphs
+
+
+def risk_rows(ctx: Context) -> list[dict[str, Any]]:
+    """Une ligne par cible, prête à être affichée en tableau."""
+    assessment = getattr(ctx, "risk", None)
+    if not isinstance(assessment, RiskAssessment):
+        return []
+    return [
+        {
+            "host": host.host,
+            "score": round(host.score, 0),
+            "label": host.label,
+            "potential": round(host.potential, 0),
+            "potential_label": host.potential_label,
+            "findings": host.findings,
+            "critical": host.critical,
+            "high": host.high,
+            "max_cvss": round(host.max_cvss, 1),
+        }
+        for host in assessment.hosts
+    ]
+
+
+def path_rows(ctx: Context) -> list[dict[str, Any]]:
+    """Chemins d'attaque déduits, du plus critique au moins critique."""
+    result = getattr(ctx, "reasoning", None)
+    if not isinstance(result, ReasoningResult):
+        return []
+    return [
+        {
+            "name": path.name,
+            "score": path.score,
+            "probability": round(path.probability * 100),
+            "impact": round(path.impact, 1),
+            "steps": [
+                {
+                    "tactic": step.tactic,
+                    "technique": step.technique,
+                    "description": step.description,
+                    "host": step.host,
+                }
+                for step in path.steps
+            ],
+            "hypotheses": list(path.hypotheses),
+        }
+        for path in result.paths
+    ]
+
+
+def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
+    """Hypothèses du raisonneur, triées par risque attendu."""
+    result = getattr(ctx, "reasoning", None)
+    if not isinstance(result, ReasoningResult):
+        return []
+    ordered = sorted(result.hypotheses, key=lambda h: h.expected_risk(), reverse=True)
+    rows: list[dict[str, Any]] = []
+    for hyp in ordered[:limit]:
+        rows.append({
+            "id": hyp.id,
+            "title": hyp.title,
+            "host": hyp.host,
+            "service": hyp.service_key,
+            "probability": round(hyp.probability * 100),
+            "status": STATUS_LABEL.get(hyp.status, hyp.status),
+            "cvss": hyp.cvss,
+            "expected": hyp.expected_risk(),
+            "evidence": [e.description for e in hyp.evidence],
+            "check": hyp.template.check,
+        })
+    return rows
+
+
+def remediation_rows(ctx: Context) -> list[dict[str, Any]]:
+    """Actions de correction, triées par priorité puis par gravité."""
+    plan = getattr(ctx, "remediation", None)
+    if not isinstance(plan, RemediationPlan):
+        return []
+    ordered = sorted(
+        plan.items,
+        key=lambda item: (item.priority, SEV_ORDER.get(item.severity, 9), item.title),
+    )
+    return [
+        {
+            "priority": item.priority,
+            "sla": item.sla_label,
+            "title": item.title,
+            "severity": item.severity,
+            "severity_label": SEV_LABEL.get(item.severity, item.severity.upper()),
+            "action": item.action,
+            "verification": item.verification,
+            "targets": sorted(set(item.targets)),
+            "controls": list(item.controls),
+            "effort": item.effort,
+            "cve": item.cve,
+            "quick_win": item.is_quick_win,
+        }
+        for item in ordered
+    ]
+
+
+def decision_paragraphs(ctx: Context) -> list[str]:
+    """Récit « comment le bot a décidé » (texte brut)."""
+    result = getattr(ctx, "reasoning", None)
+    if isinstance(result, ReasoningResult):
+        return list(result.narrative)
+    return []
 
 
 def _authorization_details(ctx: Context, scope: Scope | None) -> list[str]:
@@ -96,18 +340,210 @@ def _authorization_details(ctx: Context, scope: Scope | None) -> list[str]:
     ]
 
 
-def _finding_report_fields(finding) -> tuple[str, str, str]:
-    """Normalize legacy public-metadata findings before presenting them as vulnerabilities."""
+def _finding_report_fields(finding: Finding) -> tuple[str, str, str]:
+    """Titre, détail et remédiation **masqués**, prêts pour la publication.
+
+    Normalise aussi les anciens findings « métadonnées publiques » (robots.txt,
+    sitemap.xml, security.txt) qui ne sont pas des vulnérabilités.
+    """
+    title, detail, remediation = finding.title, finding.detail, finding.remediation
     if finding.source_module == "http-enum":
-        source = f"{finding.title} {finding.evidence}".lower()
+        source = f"{title} {finding.evidence}".lower()
         for path in ("robots.txt", "sitemap.xml", ".well-known/security.txt"):
             if path in source:
-                return (
-                    f"Fichier public standard détecté : /{path}",
-                    f"/{path} est un fichier de métadonnées normalement public ; son accessibilité seule ne constitue pas une vulnérabilité.",
-                    "",
+                title = f"Fichier public standard détecté : /{path}"
+                detail = (
+                    f"/{path} est un fichier de métadonnées normalement public ; "
+                    "son accessibilité seule ne constitue pas une vulnérabilité."
                 )
-    return finding.title, finding.detail, finding.remediation
+                remediation = ""
+                break
+    safe_title, safe_detail, safe_remediation = redact_finding_fields(title, detail, remediation)
+    return safe_title, safe_detail, safe_remediation
+
+
+def _finding_evidence(finding: Finding) -> str:
+    """Preuve masquée (un mot de passe ne doit jamais atterrir dans un livrable)."""
+    return redact_text(finding.evidence or "")
+
+
+def _finding_steps(finding: Finding) -> list[str]:
+    """Étapes de reproduction masquées."""
+    return [redact_text(step) for step in finding.steps]
+
+
+# --------------------------------------------------------------------------- #
+# Sections Markdown
+# --------------------------------------------------------------------------- #
+def _risk_overview(ctx: Context) -> list[str]:
+    """Tableau de risque par cible, en tête de rapport."""
+    lines = ["## Score de risque par cible", ""]
+    rows = risk_rows(ctx)
+    assessment = getattr(ctx, "risk", None)
+    if not rows or not isinstance(assessment, RiskAssessment):
+        lines += ["Aucune cible évaluée.", ""]
+        return lines
+
+    lines.append(
+        f"**Score global de la mission : {assessment.score:.0f}/100 — "
+        f"{assessment.label}.**"
+    )
+    lines.append("")
+    lines.append("| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max |")
+    lines.append("|---|---:|---|---:|---|---:|")
+    for row in rows:
+        lines.append(
+            f"| `{row['host']}` | {row['score']:.0f} | {row['label']} | "
+            f"{row['potential']:.0f} | {row['findings']} ({row['critical']}/{row['high']}) | "
+            f"{row['max_cvss']:.1f} |"
+        )
+    lines.append("")
+    if assessment.method:
+        lines.append(f"*Méthode : {assessment.method}*")
+        lines.append("")
+    return lines
+
+
+def _executive_summary(ctx: Context) -> list[str]:
+    """Résumé exécutif en prose — la page 1 d'un rapport de pentest pro."""
+    lines = ["## Résumé exécutif", ""]
+    for paragraph in executive_paragraphs(ctx):
+        lines.append(paragraph)
+        lines.append("")
+    return lines
+
+
+def _attack_paths_section(ctx: Context) -> list[str]:
+    rows = path_rows(ctx)
+    if not rows:
+        return []
+    lines = ["## 3ter. Chemins d'attaque probables", ""]
+    lines.append(
+        "> Ces chaînes sont **déduites** de la surface observée et des hypothèses "
+        "pondérées. Elles ne sont pas exploitées automatiquement : elles indiquent "
+        "où une compromission est la plus rentable, à confirmer par un test dédié."
+    )
+    lines.append("")
+    lines.append("| # | Chemin | Probabilité | Impact CVSS | Criticité |")
+    lines.append("|---|---|---:|---:|---:|")
+    for index, row in enumerate(rows, start=1):
+        lines.append(
+            f"| {index} | {row['name']} | {row['probability']}% | "
+            f"{row['impact']:.1f} | {row['score']:.1f}/10 |"
+        )
+    lines.append("")
+    for index, row in enumerate(rows, start=1):
+        lines.append(f"### Chemin {index} — {row['name']}")
+        for step_no, step in enumerate(row["steps"], start=1):
+            lines.append(
+                f"{step_no}. **{step['tactic']}** ({step['technique']}) — "
+                f"{step['description']} `{step['host']}`"
+            )
+        lines.append("")
+    return lines
+
+
+def _decision_section(ctx: Context) -> list[str]:
+    paragraphs = decision_paragraphs(ctx)
+    hypotheses = hypothesis_rows(ctx)
+    if not paragraphs and not hypotheses:
+        return []
+    lines = ["## 3quater. Comment le bot a décidé", ""]
+    lines.append(
+        "> Le bot ne tire pas des exploits au hasard : il pondère des hypothèses "
+        "avec les preuves observées, puis vérifie en priorité ce qui est **incertain "
+        "et grave**. Cette section documente ce raisonnement pour qu'il soit auditable."
+    )
+    lines.append("")
+    for paragraph in paragraphs:
+        lines.append(paragraph)
+        lines.append("")
+    if hypotheses:
+        lines.append("| Hypothèse | Cible | Probabilité | État | CVSS | Risque attendu |")
+        lines.append("|---|---|---:|---|---:|---:|")
+        for row in hypotheses:
+            lines.append(
+                f"| {row['title']} | `{row['host']}` | {row['probability']}% | "
+                f"{row['status']} | {row['cvss']:.1f} | {row['expected']:.1f} |"
+            )
+        lines.append("")
+
+    result = getattr(ctx, "reasoning", None)
+    if isinstance(result, ReasoningResult) and result.plan:
+        lines.append("### Plan de vérification recommandé")
+        lines.append("")
+        lines.append("| # | Phase | Action | Cible | Valeur attendue |")
+        lines.append("|---|---|---|---|---:|")
+        for action in result.plan:
+            lines.append(
+                f"| {action.order} | {action.phase} | {action.action} | "
+                f"`{action.host}` | {action.expected_value:.2f} |"
+            )
+        lines.append("")
+    return lines
+
+
+def _remediation_section(ctx: Context) -> list[str]:
+    rows = remediation_rows(ctx)
+    plan = getattr(ctx, "remediation", None)
+    lines = ["## 5. Plan de remédiation (Blue Team)", ""]
+    if not rows or not isinstance(plan, RemediationPlan):
+        lines.append("Aucune action de correction n'a pu être déduite des constats.")
+        lines.append("")
+        return lines
+
+    lines.append(
+        "Chaque constat est traduit en action concrète, dédupliquée par cause racine, "
+        "avec une priorité, un délai cible et une procédure de vérification."
+    )
+    lines.append("")
+    for bullet in plan.executive:
+        lines.append(f"- {bullet}")
+    lines.append("")
+
+    for priority in ("P1", "P2", "P3", "P4"):
+        subset = [row for row in rows if row["priority"] == priority]
+        if not subset:
+            continue
+        lines.append(f"### {PRIORITY_LABEL[priority]}")
+        lines.append("")
+        lines.append("| Action | Gravité | Cibles | Effort | Référentiels | Vérification |")
+        lines.append("|---|---|---|---|---|---|")
+        for row in subset:
+            targets = ", ".join(f"`{t}`" for t in row["targets"]) or "—"
+            controls = ", ".join(row["controls"]) or "—"
+            flag = " (quick win)" if row["quick_win"] else ""
+            lines.append(
+                f"| **{row['title']}**{flag}<br>{row['action']} | {row['severity_label']} | "
+                f"{targets} | {row['effort']} | {controls} | {row['verification']} |"
+            )
+        lines.append("")
+    return lines
+
+
+def _evidence_annex(ctx: Context) -> list[str]:
+    """Annexe : ce qui est prouvé, ce qui reste à vérifier, avec quelle limite."""
+    lines = ["## 7. Annexe — preuves, confiance et limites", ""]
+    confirmed = [f for f in ctx.findings if f.confidence in {"confirmed", "firm"}]
+    tentative = [f for f in ctx.findings if f.confidence not in {"confirmed", "firm"}]
+    lines.append(f"- Constats appuyés par une observation directe : {len(confirmed)}")
+    lines.append(f"- Constats à vérifier manuellement (non confirmés) : {len(tentative)}")
+    if tentative:
+        lines.append("")
+        lines.append("### Constats non confirmés")
+        for finding in tentative[:25]:
+            title, _, _ = _finding_report_fields(finding)
+            lines.append(
+                f"- `{finding.host}` — {title} "
+                f"({CONF_LABEL.get(finding.confidence, finding.confidence)})"
+            )
+    lines.append("")
+    lines.append(
+        "Un constat « à vérifier » est un indice, pas une vulnérabilité : il ne doit "
+        "pas être présenté comme tel en comité de direction."
+    )
+    lines.append("")
+    return lines
 
 
 def _footprint_section(ctx: Context, stealth_name: str | None) -> list[str]:
@@ -153,16 +589,23 @@ def _footprint_section(ctx: Context, stealth_name: str | None) -> list[str]:
     return lines
 
 
+# --------------------------------------------------------------------------- #
+# Markdown
+# --------------------------------------------------------------------------- #
 def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: str | None = None,
              scope: Scope | None = None) -> Path:
+    ensure_analysis(ctx, scope)
     out = Path(out_path)
     lines: list[str] = []
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
     lines.append("# Rapport de mission — Red Team Orchestrator")
     lines.append("")
     lines.append(f"*Généré le {now}*")
     lines.append("")
+
+    # Le score d'abord : c'est ce que lit un décideur en premier.
+    lines += _risk_overview(ctx)
 
     # Résumé exécutif (page 1)
     lines += _executive_summary(ctx)
@@ -178,9 +621,7 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     lines.append(f"- Hôtes analysés : **{len(ctx.hosts)}**")
     lines.append(f"- Services ouverts : **{len(ctx.all_services())}**")
     lines.append(f"- Findings : **{len(ctx.findings)}**")
-    counts: dict[str, int] = {}
-    for f in ctx.findings:
-        counts[f.severity] = counts.get(f.severity, 0) + 1
+    counts = _severity_counts(ctx)
     for sev in ("critical", "high", "medium", "low", "info"):
         if counts.get(sev):
             lines.append(f"  - {SEV_LABEL[sev]} : {counts[sev]}")
@@ -214,15 +655,17 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         lines.append(f"- Hôte : `{f.host}`")
         if f.cve:
             lines.append(f"- Référence : {f.cve}")
-        if f.evidence:
-            lines.append(f"- Preuve : {f.evidence}")
+        evidence = _finding_evidence(f)
+        if evidence:
+            lines.append(f"- Preuve : {evidence}")
         if detail:
             lines.append(f"- Détail : {detail}")
         lines.append(f"- Confiance : **{CONF_LABEL.get(f.confidence, f.confidence)}**")
         if f.attack_refs:
             lines.append("- MITRE ATT&CK : " + " ; ".join(describe(t) for t in f.attack_refs))
-        if f.steps:
-            lines.append("- Reproduction : " + " → ".join(f.steps))
+        steps = _finding_steps(f)
+        if steps:
+            lines.append("- Reproduction : " + " → ".join(steps))
         if remediation:
             lines.append(f"- **Remédiation : {remediation}**")
         lines.append(f"- Source : module `{f.source_module}` — {f.timestamp}")
@@ -240,6 +683,10 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
             lines.append(f"- {describe(t)} — {techs[t]} finding(s)")
         lines.append("")
 
+    # 3ter / 3quater : chemins d'attaque + raisonnement
+    lines += _attack_paths_section(ctx)
+    lines += _decision_section(ctx)
+
     # 4. Timeline (kill chain)
     lines.append("## 4. Déroulé de la mission (timeline)")
     lines.append("")
@@ -249,14 +696,11 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     lines.append("```")
     lines.append("")
 
-    # 5. Recommandations génériques (à personnaliser)
-    lines.append("## 5. Recommandations")
-    lines.append("")
-    lines.append("- Mettre à jour les services identifiés comme vulnérables (voir §3).")
-    lines.append("- Changer tous les identifiants par défaut.")
-    lines.append("- Fermer/filtrer les ports non nécessaires.")
-    lines.append("- Mettre en place de la détection côté blue team pour les scans et tentatives d'auth.")
-    lines.append("")
+    # 5. Plan de remédiation priorisé (remplace les recommandations génériques)
+    lines += _remediation_section(ctx)
+    if not ctx.findings:
+        lines.append("- Maintenir le rythme de patch management et re-tester après changement majeur.")
+        lines.append("")
 
     # §5bis — Investigation adaptative (confirmation des findings)
     investigation = getattr(ctx, "investigation", None)
@@ -278,20 +722,32 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     # §6 — Carte de furtivité / OPSEC
     lines += _footprint_section(ctx, stealth_name)
 
+    # §7 — Annexe preuves & limites
+    lines += _evidence_annex(ctx)
+
     out.write_text("\n".join(lines), encoding="utf-8")
     return out
 
 
+# --------------------------------------------------------------------------- #
+# JSON
+# --------------------------------------------------------------------------- #
 def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None = None,
                  scope: Scope | None = None) -> Path:
     """Export machine-lisible des findings (pour chaîner avec d'autres outils)."""
+    ensure_analysis(ctx, scope)
     out = Path(out_path)
     score, label = _risk_score(ctx)
+    assessment = getattr(ctx, "risk", None)
+    plan = getattr(ctx, "remediation", None)
+    reasoning = getattr(ctx, "reasoning", None)
     data = {
-        "generated": datetime.now(timezone.utc).isoformat(),
+        "generated": datetime.now(UTC).isoformat(),
         "stealth_profile": stealth_name,
         "risk_score": score,
         "risk_label": label,
+        "risk": assessment.as_dict() if isinstance(assessment, RiskAssessment) else None,
+        "executive_summary": executive_paragraphs(ctx),
         "authorization_and_scope": _authorization_details(ctx, scope),
         "hosts": [
             {
@@ -310,6 +766,9 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
             _finding_json(f)
             for f in ctx.findings
         ],
+        "remediation": plan.as_dict() if isinstance(plan, RemediationPlan) else None,
+        "reasoning": reasoning.as_dict() if isinstance(reasoning, ReasoningResult) else None,
+        "attack_paths": path_rows(ctx),
         "timeline": ctx.timeline,
         "investigation": getattr(ctx, "investigation", None),
     }
@@ -317,12 +776,29 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
     return out
 
 
-def _finding_json(finding) -> dict:
+def _finding_json(finding: Finding) -> dict:
     title, detail, remediation = _finding_report_fields(finding)
     return {
         "host": finding.host, "title": title, "severity": finding.severity,
-        "confidence": finding.confidence, "steps": finding.steps,
-        "detail": detail, "evidence": finding.evidence, "cve": finding.cve,
+        "confidence": finding.confidence, "steps": _finding_steps(finding),
+        "detail": detail, "evidence": _finding_evidence(finding), "cve": finding.cve,
         "attack_refs": finding.attack_refs, "remediation": remediation,
         "source_module": finding.source_module, "timestamp": finding.timestamp,
     }
+
+
+__all__ = [
+    "CONF_LABEL",
+    "PRIORITY_LABEL",
+    "SEV_LABEL",
+    "SEV_ORDER",
+    "decision_paragraphs",
+    "ensure_analysis",
+    "executive_paragraphs",
+    "generate",
+    "generate_json",
+    "hypothesis_rows",
+    "path_rows",
+    "remediation_rows",
+    "risk_rows",
+]
