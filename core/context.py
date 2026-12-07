@@ -60,6 +60,12 @@ class Finding:
     # inconnu : le scoring retombera alors sur une estimation par intervalle de
     # sévérité, explicitement marquée comme telle dans le rapport.
     cvss: float | None = None
+    #: Clé de cause racine déclarée par le module (``"security-headers"``).
+    #: Deux findings de même clé sur le même hôte sont fusionnés par core.dedup ;
+    #: c'est plus fiable qu'une heuristique sur le titre.
+    dedup_key: str = ""
+    #: Modules dont le constat a été absorbé lors d'une fusion (traçabilité).
+    merged_from: list[str] = field(default_factory=list)
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
@@ -103,6 +109,8 @@ class Context:
         return host
 
     def add_finding(self, finding: Finding) -> None:
+        # On n'ajoute jamais un finding sans module source : c'est ce qui permet
+        # de tracer, puis de fusionner, les doublons entre modules.
         self.findings.append(finding)
         self.log(finding.source_module, f"[{finding.severity.upper()}] {finding.title} sur {finding.host}")
 

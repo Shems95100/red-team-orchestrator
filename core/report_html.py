@@ -160,6 +160,9 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
         h.append(f"<b>{escape(title)}</b>")
         h.append(f"<div class='muted'>Hôte : <code>{escape(f.host)}</code> · "
                  f"Confiance : {escape(CONF_LABEL.get(f.confidence, f.confidence))}</div>")
+        if f.merged_from:
+            h.append(f"<div class='muted'>Constat croisé : {len(f.merged_from)} autre(s) "
+                     f"module(s) ({escape(', '.join(f.merged_from))})</div>")
         if detail:
             h.append(f"<div>{escape(detail)}</div>")
         h.append(f"<div class='muted'>CVSS : {escape(finding_cvss_text(f))}</div>")

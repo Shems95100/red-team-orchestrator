@@ -31,6 +31,7 @@ from typing import Any
 
 from core.attack import describe
 from core.context import Context, Finding
+from core.dedup import dedupe
 from core.reasoning import ReasoningResult, reason
 from core.redact import redact_finding_fields, redact_text
 from core.remediation import RemediationPlan
@@ -79,6 +80,14 @@ def ensure_analysis(ctx: Context, scope: Scope | None = None) -> None:
     mission, on ne recalcule rien — le rapport doit refléter ce que le bot a
     réellement décidé, pas une analyse refaite après coup.
     """
+    # Fusion des doublons **avant** tout calcul : score, plan de remédiation et
+    # quatre formats de rapport doivent raisonner sur la même liste consolidée.
+    # Sans cela, un même défaut compté deux fois fausse le risque affiché.
+    try:
+        dedupe(ctx)
+    except Exception as exc:  # pragma: no cover - le rapport ne doit jamais bloquer
+        ctx.log("report", f"Dédoublonnage indisponible : {exc!r}")
+
     if getattr(ctx, "reasoning", None) is None:
         try:
             ctx.reasoning = reason(ctx, scope)
@@ -681,6 +690,9 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
             lines.append(f"- Preuve : {evidence}")
         if detail:
             lines.append(f"- Détail : {detail}")
+        if f.merged_from:
+            lines.append(f"- Constat croisé : {len(f.merged_from)} autre(s) module(s) "
+                         f"({', '.join(f'`{m}`' for m in f.merged_from)})")
         lines.append(f"- Confiance : **{CONF_LABEL.get(f.confidence, f.confidence)}**")
         lines.append(f"- CVSS : {finding_cvss_text(f)}")
         if f.attack_refs:
@@ -805,6 +817,7 @@ def _finding_json(finding: Finding) -> dict:
         "confidence": finding.confidence, "steps": _finding_steps(finding),
         "detail": detail, "evidence": _finding_evidence(finding), "cve": finding.cve,
         "cvss": finding.cvss, "cvss_estimated": finding.cvss is None,
+        "dedup_key": finding.dedup_key, "merged_from": list(finding.merged_from),
         "attack_refs": finding.attack_refs, "remediation": remediation,
         "source_module": finding.source_module, "timestamp": finding.timestamp,
     }

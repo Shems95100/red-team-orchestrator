@@ -147,6 +147,9 @@ class HttpEnum(Module):
             ctx.add_finding(Finding(
                 host=host, title="En-têtes de sécurité manquants",
                 severity="low", confidence="firm",
+                # Même cause racine que le constat de web_probe : les deux modules
+                # constatent l'absence des mêmes en-têtes sur la même cible.
+                dedup_key="security-headers",
                 detail="Manquants : " + ", ".join(missing),
                 evidence=base, source_module=self.name,
                 remediation="Ajouter les en-têtes de sécurité HTTP manquants (CSP, HSTS, "

@@ -154,6 +154,7 @@ class WebProbe(Module):
             ctx, service,
             title="En-têtes de sécurité HTTP manquants",
             severity=severity,
+            dedup_key="security-headers",
             detail=(
                 "L'application n'envoie pas les en-têtes de sécurité attendus. Sans CSP, une "
                 "injection HTML devient exploitable ; sans HSTS, le trafic peut être dégradé en clair."
@@ -329,6 +330,7 @@ class WebProbe(Module):
         refs: Iterable[str],
         remediation: str,
         steps: list[str],
+        dedup_key: str = "",
     ) -> None:
         """Enregistre un constat issu d'une observation réelle.
 
@@ -371,6 +373,7 @@ class WebProbe(Module):
             remediation=remediation,
             confidence="confirmed",   # observable directement dans la réponse HTTP
             steps=steps,
+            dedup_key=dedup_key,
         ))
 
     def _capture(self, service: Service, method: str, url: str, response: HttpResponse) -> None:
