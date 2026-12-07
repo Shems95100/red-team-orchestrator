@@ -55,6 +55,12 @@ class HypothesisTemplate:
     controls: tuple[str, ...] = ()   # références CIS / ANSSI
     mitre: tuple[str, ...] = ()
     exposure_weight: float = 1.0     # pondération selon l'exposition réseau
+    #: Capacité imposée, prioritaire sur la déduction par catégorie.
+    #: Nécessaire pour distinguer un accès **aux données** (base, cache, index)
+    #: d'un accès **au système** : sans cette surcharge, aucune hypothèse ne
+    #: produisait la capacité ``data_access`` et la branche « collecte puis
+    #: exfiltration » du graphe d'attaque restait inatteignable.
+    capability: str = ""
 
 
 @dataclass(frozen=True)
@@ -345,6 +351,7 @@ DB_EXPOSED = HypothesisTemplate(
     remediation="Cloisonner la base dans un VLAN applicatif, n'autoriser que les serveurs applicatifs, imposer TLS et des comptes nominatifs.",
     controls=(ANSSI_HYGIENE_20, CIS_MYSQL_BIND, CIS_PG_AUTH, CIS_MSSQL_AUTH),
     mitre=("T1190", "T1078"),
+    capability="data_access",
 )
 
 REDIS_NOAUTH = HypothesisTemplate(
@@ -358,6 +365,7 @@ REDIS_NOAUTH = HypothesisTemplate(
     remediation="Activer `requirepass`/ACL, bind sur localhost, désactiver les commandes dangereuses (CONFIG, MODULE).",
     controls=(CIS_REDIS_AUTH, ANSSI_HYGIENE_20),
     mitre=("T1190",),
+    capability="data_access",
 )
 
 MONGO_NOAUTH = HypothesisTemplate(
@@ -371,6 +379,7 @@ MONGO_NOAUTH = HypothesisTemplate(
     remediation="Activer l'authentification (SCRAM), bind localhost, cloisonner le port 27017.",
     controls=(ANSSI_HYGIENE_20, ANSSI_HYGIENE_29),
     mitre=("T1190",),
+    capability="data_access",
 )
 
 ELASTIC_NOAUTH = HypothesisTemplate(

@@ -64,6 +64,19 @@ CONFIRMED_AT = 0.90
 SUPPORTED_AT = 0.65
 REFUTED_AT = 0.15
 
+#: Seuil de composition des chemins d'attaque. Plus bas que ``SUPPORTED_AT`` :
+#: un maillon de chaîne est par nature incertain. La probabilité du chemin est
+#: le produit de ses maillons, donc un scénario spéculatif reste en bas du
+#: classement au lieu d'être censuré (ou pire, affiché comme acquis).
+PATH_CHAIN_AT = 0.20
+
+#: Capacités qui ouvrent un chemin d'attaque (point d'entrée).
+#: ``configuration_weakness`` en fait partie : une mauvaise configuration
+#: exploitable donne la main sans qu'une CVE soit prouvée. ``data_access`` aussi :
+#: une base joignable sans authentification n'a besoin d'aucune étape préalable
+#: pour livrer ses données — c'est déjà l'impact.
+ENTRY_CAPABILITIES = ("remote_access", "exploitation", "configuration_weakness", "data_access")
+
 #: Coût relatif des vérifications (utilisé par le planificateur).
 PROBE_COST = {"fingerprint": 1.0, "http": 1.5, "auth": 2.0, "protocol": 2.5, "exploit": 4.0}
 
@@ -186,7 +199,14 @@ class Hypothesis:
 
     @property
     def capability(self) -> str:
-        return CATEGORY_CAPABILITY.get(self.template.category, "reconnaissance")
+        """Capacité offensive offerte par l'hypothèse.
+
+        Un template peut l'imposer (``data_access`` pour une base joignable) ;
+        sinon elle se déduit de la catégorie.
+        """
+        return self.template.capability or CATEGORY_CAPABILITY.get(
+            self.template.category, "reconnaissance"
+        )
 
     def add_evidence(self, description: str, strength: float, *, supports: bool = True, origin: str = "observation") -> Hypothesis:
         """Ajoute une preuve et retourne l'hypothèse (chaînable)."""
@@ -471,36 +491,98 @@ def build_attack_paths(
 
     Règles de composition (explicites, donc auditables) :
 
-    * ``remote_access`` / ``exploitation`` sur un hôte → point d'entrée ;
-    * ``credential_access`` ou ``credential_capture`` → mouvement latéral
-      possible vers un hôte du même segment qui expose SMB/LDAP/WinRM ;
-    * mouvement latéral + ``data_access`` → chemin d'exfiltration ;
-    * une chaîne de plus de ``max_depth`` étapes est tronquée (pas de scénario
-      romanesque : on garde ce qui est démontrable).
+    * un **point d'entrée** est une capacité qui donne la main sur l'hôte :
+      ``remote_access`` (service d'accès), ``exploitation`` (faille
+      exploitable) ou ``configuration_weakness`` (mauvaise configuration
+      exploitable). Exiger un exploit *confirmé* rendait la section toujours
+      vide : en audit, aucune faille n'est prouvée, et le rapport affichait
+      « 0 chemin » alors que la surface, elle, était bien réelle ;
+    * la **reconnaissance** observée (version divulguée, bannière) est placée
+      en première étape quand elle existe : c'est ainsi qu'un attaquant
+      choisit son exploit, et cela documente la source de la décision ;
+    * ``data_access`` puis ``exfiltration`` prolongent le chemin vers l'impact
+      métier (lecture de données, puis sortie) ;
+    * ``credential_access`` / ``credential_capture`` → mouvement latéral vers
+      un hôte du même segment qui expose SMB/LDAP/WinRM ;
+    * au-delà de ``max_depth`` étapes, la chaîne est tronquée : pas de scénario
+      romanesque.
+
+    La probabilité d'un chemin est le **produit** des probabilités de ses
+    maillons : un chemin long et spéculatif descend donc naturellement dans le
+    classement, sans qu'il faille l'interdire. C'est ce qui permet d'afficher un
+    scénario plausible sans lui donner le poids d'un fait.
     """
     paths: list[AttackPath] = []
     by_host: dict[str, list[Hypothesis]] = {}
     for hyp in hypotheses:
         by_host.setdefault(hyp.host, []).append(hyp)
 
-    host_caps = {host: _capabilities(hyps) for host, hyps in by_host.items()}
+    # Seuil bas volontaire : un maillon « ouvert » reste une hypothèse de chaîne.
+    host_caps = {host: _capabilities(hyps, PATH_CHAIN_AT) for host, hyps in by_host.items()}
 
     # --- 1. Chemins d'entrée (un seul hôte) ------------------------------- #
     for host, caps in host_caps.items():
-        for capability in ("remote_access", "exploitation"):
+        for capability in ENTRY_CAPABILITIES:
             for hyp in caps.get(capability, [])[:2]:
                 tactic, technique = CAPABILITY_TACTIC[capability]
-                steps = [AttackStep(tactic, technique, f"{hyp.title} sur {host}", host)]
-                # Enchaînement direct vers les données si le service y donne accès.
-                if "data_access" in caps:
-                    data_hyp = caps["data_access"][0]
-                    steps.append(AttackStep("Collection", "T1005", f"accès aux données via {data_hyp.service_key}", host))
+                steps: list[AttackStep] = []
+                probabilities = [hyp.probability]
+                impacts = [hyp.cvss]
+                used = [hyp.id]
+
+                # 1a. Reconnaissance préalable, si elle a réellement été observée.
+                recon = (caps.get("reconnaissance") or [None])[0]
+                if recon is not None:
+                    steps.append(AttackStep(
+                        "Reconnaissance", "T1592", f"{recon.title} — choix de l'exploit", host,
+                    ))
+                    probabilities.append(recon.probability)
+                    impacts.append(recon.cvss)
+                    used.insert(0, recon.id)
+
+                # 1b. Point d'entrée. Quand la capacité EST l'accès aux données
+                # (base joignable), l'étape d'entrée est déjà la collection.
+                steps.append(AttackStep(tactic, technique, f"{hyp.title} sur {host}", host))
+
+                # 1c. Impact : accès aux données puis exfiltration.
+                data_hyp = None if capability == "data_access" else (caps.get("data_access") or [None])[0]
+                if capability == "data_access":
+                    # Rayon d'action direct : sortie des données, sans étape inventée.
+                    steps.append(AttackStep(
+                        "Exfiltration", "T1041", f"sortie des données hors de {host}", host,
+                    ))
+                if data_hyp is not None:
+                    steps.append(AttackStep(
+                        "Collection", "T1005",
+                        f"accès aux données via {data_hyp.service_key}", host,
+                    ))
+                    probabilities.append(data_hyp.probability)
+                    impacts.append(data_hyp.cvss)
+                    used.append(data_hyp.id)
+                    exfil = (caps.get("exfiltration") or [None])[0]
+                    steps.append(AttackStep(
+                        "Exfiltration", "T1041",
+                        f"sortie des données hors de {host}", host,
+                    ))
+                    if exfil is not None:
+                        probabilities.append(exfil.probability)
+                        used.append(exfil.id)
+
+                probability = 1.0
+                for value in probabilities:
+                    probability *= value
+                if capability == "data_access":
+                    suffix = " — exposition directe des données"
+                elif data_hyp is not None:
+                    suffix = " puis collecte de données"
+                else:
+                    suffix = ""
                 paths.append(AttackPath(
-                    name=f"Compromission directe de {host}",
+                    name=f"Compromission de {host}{suffix}",
                     steps=steps[:max_depth],
-                    probability=hyp.probability,
-                    impact=hyp.cvss,
-                    hypotheses=[hyp.id],
+                    probability=round(probability, 4),
+                    impact=max(impacts),
+                    hypotheses=used,
                 ))
 
     # --- 2. Mouvement latéral --------------------------------------------- #
