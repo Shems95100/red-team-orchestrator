@@ -27,6 +27,7 @@ technique **et** exécutif — avec un plan de remédiation Blue Team priorisé.
 - [Le rapport](#le-rapport)
 - [Configuration](#configuration)
 - [Qualité & tests](#qualité--tests)
+- [Limites connues](#limites-connues)
 - [Modèle de confiance](#modèle-de-confiance)
 - [Usage éthique et légal](#usage-éthique-et-légal)
 - [Roadmap](#roadmap)
@@ -176,11 +177,11 @@ module passe donc `--script-args=smbport=<port>` (une passe par port, l'argument
 anonymes par partage en sont extraits : une écriture anonyme (`tmp` en
 `READ/WRITE`) est un constat `high`, une simple lecture un `medium`.
 
-Limite mesurée sur le lab : à travers le port publié par Docker Desktop,
-`smb-enum-shares` et `smb-security-mode` répondent, mais SAMR et LSA renvoient un
-« fault » MSRPC — donc `smb-enum-users` n'énumère rien par ce chemin, alors que
-les mêmes scripts réussissent quand la cible est jointe directement sur le même
-numéro de port. Le module **journalise** cet échec au lieu d'en faire un constat.
+À travers le port publié par Docker Desktop, `smb-enum-shares` fonctionne
+(5 partages, `tmp` en `READ/WRITE`) mais `smb-enum-users` ne rend aucun compte :
+le proxy de port rompt l'énumération SAMR. Le module journalise cet échec au lieu
+d'en faire un constat. Mesures, interprétation et contournements :
+[Limites connues](#limites-connues).
 
 Le healthcheck de DVWA utilise PHP et non `curl` : l'image `vulnerables/web-dvwa`
 ne contient ni `curl` ni `wget`, si bien qu'un healthcheck `curl` échouait
@@ -309,6 +310,79 @@ python -m ruff check .
 
 ---
 
+## Limites connues
+
+Un outil de pentest qui cache ses angles morts produit de faux négatifs. Cette
+section documente ce que celui-ci **ne peut pas** conclure sur le lab fourni.
+
+### Docker Desktop : le proxy de port publié bloque l'énumération de comptes SMB
+
+Le lab publie SMB sur des ports hauts (`127.0.0.1:4445` → Samba `445`). Entre
+l'hôte et le conteneur, Docker Desktop insère un proxy en espace utilisateur. Or
+certaines transactions SMB/MSRPC le traversent mal.
+
+Mesures réalisées à **arguments strictement identiques** — même cible Samba, même
+numéro de port `4445`, même `--script-args=smbport=4445`, même nmap 7.991 :
+
+| Chemin réseau | `smb-enum-users` | `smb-enum-shares` |
+|---|---|---|
+| conteneur → relais `socat 4445` → Samba `445` | comptes réels : `backup` (RID 1068), `bin` (1004), `bind` (1210), `daemon` (1002), `dhcp` (1202)… | 5 partages, `tmp` en `READ/WRITE` |
+| hôte → `127.0.0.1:4445` (proxy Docker Desktop) | **aucune sortie de script** | **5 partages, `tmp` en `READ/WRITE`** |
+
+Le numéro de port, le dialecte SMB1, le serveur et la commande sont donc hors de
+cause : seul le **chemin** change. Le même Samba derrière un relais `socat` rend
+ses comptes. Deux scripts se comportent différemment :
+
+- **`smb-enum-shares` n'est pas affecté** : les droits anonymes par partage sont
+  obtenus normalement à travers le proxy. C'est la source des constats SMB du
+  rapport, et ils sont donc réels.
+- **`smb-enum-users` est bloqué** : soit un *fault* MSRPC explicite sur SAMR et
+  LSA, soit aucune sortie du tout. La liste des comptes n'est jamais obtenue par
+  ce chemin.
+
+Deux autres échecs, eux, **ne viennent pas du proxy** — vérifié en les
+reproduisant en direct, sans lui :
+
+- `smb-os-discovery` rend `ERROR: Script execution failed` des deux côtés (ce
+  nmap face à Samba 3.0.20) ;
+- `rpcclient` rend `NT_STATUS_CONNECTION_DISCONNECTED` des deux côtés : c'est une
+  limite du client, pas du réseau. Il n'est donc pas utilisé comme voie de secours.
+
+**Interprétation** — hypothèse, non prouvée au niveau paquet : l'énumération SAMR
+enchaîne de nombreuses transactions MSRPC sur canal nommé, et le proxy de Docker
+Desktop les rompt. Le relais `socat`, qui relaie le même flux en TCP simple,
+fonctionne, ce qui écarte le serveur.
+
+**Conséquence à retenir** : sur un lab joint par port publié, une **absence** de
+comptes SMB ne vaut pas absence d'exposition. Le module ne transforme jamais un
+échec de script en constat : il l'écrit dans le journal
+(`[smb-enum] smb-os-discovery sur 127.0.0.1:4445 : ERROR: …`). C'est délibéré —
+un script muet n'est pas un serveur durci.
+
+**Pour obtenir les comptes**, trois voies :
+
+1. lancer la mission **depuis le réseau Docker** (conteneur outillé sur
+   `rto-lab_default`, cible `rto-metasploitable`) : chemin direct, comptes rendus ;
+2. héberger le lab sur un hôte Linux où `445` est natif, sans proxy de port ;
+3. à défaut, s'en tenir à `smbclient`, qui fonctionne à travers le proxy et
+   fournit partages et version du serveur.
+
+### Autres limites
+
+- `smbclient` n'existe pas sous Windows : le module le remplace par un conteneur
+  Docker. Sans Docker ni binaire natif, il le signale et se limite à la
+  négociation protocolaire.
+- Les images du lab ne sont pas pré-téléchargées : le premier lancement paie le
+  téléchargement, d'où le délai de 240 s accordé à la première exécution
+  conteneurisée.
+- Le plafond `CVSS max (est.)` du tableau de risque est une **estimation**
+  (milieu de la bande de gravité) quand la cible n'expose aucun score NVD ; la
+  colonne est étiquetée comme telle plutôt que présentée comme une mesure.
+- Les preuves citent toujours le port réellement interrogé : un même serveur peut
+  se comporter différemment selon le port d'écoute.
+
+---
+
 ## Modèle de confiance
 
 | Niveau | Signification | Exemple |
@@ -359,6 +433,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Énumération SMB réelle (partages, session nulle) avec repli conteneurisé
 - [x] Scripts nmap SMB sur port non standard (`smbport`), droits anonymes par partage
 - [x] Healthcheck Docker fiable (test applicatif réel, sans binaire absent)
+- [x] Limites connues documentées et mesurées (proxy Docker Desktop, rpcclient)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [ ] Connecteur Nessus/OpenVAS (import de résultats)
 - [ ] Exécution parallèle bornée multi-cibles
