@@ -389,7 +389,7 @@ def _risk_overview(ctx: Context) -> list[str]:
         f"{assessment.label}.**"
     )
     lines.append("")
-    lines.append("| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max |")
+    lines.append("| Cible | Score | Niveau | Potentiel | Constats (crit./élevés) | CVSS max (est.) |")
     lines.append("|---|---:|---|---:|---|---:|")
     for row in rows:
         lines.append(
@@ -397,6 +397,9 @@ def _risk_overview(ctx: Context) -> list[str]:
             f"{row['potential']:.0f} | {row['findings']} ({row['critical']}/{row['high']}) | "
             f"{row['max_cvss']:.1f} |"
         )
+    lines.append("")
+    lines.append("*CVSS max estimé : milieu de l'intervalle de la sévérité, faute de score CVSS "
+                 "d'éditeur ; à remplacer par le score de l'avis lors de la revue.*")
     lines.append("")
     if assessment.method:
         lines.append(f"*Méthode : {assessment.method}*")

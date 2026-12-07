@@ -96,7 +96,7 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
     if rows:
         pdf.set_font("Helvetica", "B", 10)
         _row(pdf, [(50, "Cible"), (18, "Score"), (30, "Niveau"),
-                   (22, "Potentiel"), (30, "Constats"), (20, "CVSS")])
+                   (22, "Potentiel"), (30, "Constats"), (20, "CVSS est.")])
         pdf.set_font("Helvetica", "", 9)
         for row in rows:
             _row(pdf, [

@@ -94,7 +94,7 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
     if rows:
         h.append(f"<p><b>Score global : {score}/100 — {escape(label)}</b></p>")
         h.append("<table><tr><th>Cible</th><th>Score</th><th>Niveau</th>"
-                 "<th>Potentiel</th><th>Constats</th><th>CVSS max</th></tr>")
+                 "<th>Potentiel</th><th>Constats</th><th>CVSS max (est.)</th></tr>")
         for row in rows:
             h.append(
                 f"<tr><td><code>{escape(row['host'])}</code></td>"
@@ -104,6 +104,8 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
                 f"<td>{row['max_cvss']:.1f}</td></tr>"
             )
         h.append("</table>")
+        h.append("<p class='muted'>CVSS max estimé : milieu de l'intervalle de la sévérité, "
+                 "faute de score CVSS d'éditeur.</p>")
     else:
         h.append("<p class='muted'>Aucune cible évaluée.</p>")
 
