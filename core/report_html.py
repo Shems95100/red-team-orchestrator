@@ -213,6 +213,32 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
                          f"<td>{row['cvss']:.1f}</td><td>{row['expected']:.1f}</td></tr>")
             h.append("</table>")
 
+    # --- Investigation adaptative ------------------------------------------- #
+    investigation = getattr(ctx, "investigation", None)
+    if isinstance(investigation, dict):
+        summary = investigation.get("summary", {})
+        refuted = sum(1 for f in ctx.findings if f.confidence == "refuted")
+        h.append("<h2>Investigation adaptative</h2>")
+        h.append("<p>Chaque constat est traité comme une <b>hypothèse à confirmer</b>, pas "
+                 "comme une vérité : chaque test rejoue l'observation et peut la confirmer "
+                 "ou l'<b>écarter</b>.</p>")
+        h.append("<table><tr><th>Hypothèses</th><th>Confirmées</th><th>Plausibles</th>"
+                 "<th>Signalées scanner</th><th>Tests exécutés</th><th>Écartés</th>"
+                 "<th>Arrêt</th></tr>")
+        h.append(
+            f"<tr><td>{summary.get('hypotheses_total', 0)}</td>"
+            f"<td>{summary.get('confirmed', 0)}</td>"
+            f"<td>{summary.get('plausible', 0)}</td>"
+            f"<td>{summary.get('scanner_reported', 0)}</td>"
+            f"<td>{summary.get('tests_run', 0)}</td>"
+            f"<td>{refuted}</td>"
+            f"<td><code>{escape(str(investigation.get('stop_reason', 'n/a')))}</code></td></tr>"
+        )
+        h.append("</table>")
+        if refuted:
+            h.append("<p class='muted'>Les constats écartés restent listés, rétrogradés en "
+                     "information : la trace du test négatif est conservée.</p>")
+
     # --- Remédiation -------------------------------------------------------- #
     h.append("<h2>Plan de remédiation (Blue Team)</h2>")
     items = remediation_rows(ctx)

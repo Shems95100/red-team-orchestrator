@@ -186,6 +186,24 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             ))
         pdf.ln(2)
 
+    # Investigation adaptative
+    investigation = getattr(ctx, "investigation", None)
+    if isinstance(investigation, dict):
+        summary = investigation.get("summary", {})
+        refuted = sum(1 for f in ctx.findings if f.confidence == "refuted")
+        _h2(pdf, "Investigation adaptative")
+        pdf.set_font("Helvetica", "", 9)
+        _mc(pdf, 5, _latin1("Chaque constat est une hypothese a confirmer, pas une verite."))
+        _mc(pdf, 5, _latin1(
+            f"Hypotheses : {summary.get('hypotheses_total', 0)} | "
+            f"confirmees : {summary.get('confirmed', 0)} | "
+            f"plausibles : {summary.get('plausible', 0)} | "
+            f"tests executes : {summary.get('tests_run', 0)} | "
+            f"ecartes : {refuted}"
+        ))
+        _mc(pdf, 5, _latin1(f"Arret : {investigation.get('stop_reason', 'n/a')}"))
+        pdf.ln(2)
+
     # Plan de remédiation
     _h2(pdf, "Plan de remediation (Blue Team)")
     items = remediation_rows(ctx)

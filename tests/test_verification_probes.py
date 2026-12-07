@@ -267,6 +267,23 @@ class TestReportImpact:
         assert ctx.investigation["summary"]["tests_run"] >= 1
 
 
+def test_html_report_shows_investigation_section(monkeypatch, tmp_path) -> None:
+    """Les quatre formats doivent dire la même chose : le HTML affichait 0 test."""
+    ctx = make_ctx(Finding(host=HOST, title="En-têtes de sécurité HTTP manquants",
+                           severity="medium", source_module="web-probe"))
+    install(monkeypatch, headers={"Server": "Apache/2.4.25"})
+
+    engine = InvestigationEngine(scope=lab_scope(), probes=default_verification_probes())
+    engine.investigate(ctx, engine.seed_from_findings(ctx))
+
+    from core.report_html import generate_html
+
+    out = generate_html(ctx, tmp_path / "rapport.html")
+    html = out.read_text(encoding="utf-8")
+    assert "Investigation adaptative" in html
+    assert "Tests exécutés" in html
+
+
 def test_out_of_scope_service_is_blocked() -> None:
     """Une probe ne doit jamais sortir du périmètre, même pour vérifier un constat."""
     ctx = Context()
