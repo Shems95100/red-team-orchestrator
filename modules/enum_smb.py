@@ -61,7 +61,10 @@ class SmbEnum(Module):
                f"-T{self.stealth.nmap_timing}", "-Pn", host]
         ctx.log(self.name, f"nmap SMB : {' '.join(cmd)}")
         try:
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=300)
+            # stdin explicite : sans lui, Windows échoue (WinError 6) quand le
+            # parent n'a pas de descripteur 0 valide (mission pipée, service, GUI).
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True,
+                                 timeout=300, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             ctx.log(self.name, f"Timeout nmap SMB sur {host}")
             return
@@ -107,7 +110,8 @@ class SmbEnum(Module):
         cmd = ["smbclient", "-L", f"//{host}", "-N"]  # -N = session null (sans mot de passe)
         ctx.log(self.name, f"smbclient : {' '.join(cmd)}")
         try:
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True,
+                                 timeout=60, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return
         if "Sharename" in (res.stdout or ""):

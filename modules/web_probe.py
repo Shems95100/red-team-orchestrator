@@ -49,6 +49,9 @@ ADMIN_PATHS: tuple[tuple[str, str, str], ...] = (
 )
 
 #: Vecteurs CVSS utilisés (calculés ensuite par core.cvss).
+#: ``VECTOR_ADMIN`` ne vaut que pour une console réellement accessible sans
+#: authentification (HTTP 200) : sur un 401/403, aucun impact n'est démontré et
+#: le finding reste informatif (voir ``_check_admin_paths``).
 VECTOR_HEADERS = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
 VECTOR_BANNER = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
 VECTOR_LISTING = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
@@ -264,22 +267,48 @@ class WebProbe(Module):
             self._capture(service, "GET", url, response)
             if response.status not in {200, 401, 403}:
                 continue
-            # 401/403 = protégé mais présent : la surface existe, le contrôle d'accès aussi.
+            # Deux situations très différentes derrière le même chemin :
+            #
+            # * 200 → la console répond sans authentification : le vecteur
+            #   ADMIN (9.8) décrit bien la situation, la sévérité en découle ;
+            # * 401/403 → le contrôle d'accès fonctionne. Aucune donnée n'est
+            #   obtenue, aucun impact n'est démontré : c'est une observation de
+            #   surface, pas une vulnérabilité. Lui attribuer le vecteur ADMIN
+            #   produisait un faux positif CRITIQUE (défaut relevé en lab),
+            #   d'où l'absence de score CVSS dans ce cas.
             exposed = response.status == 200
+            if exposed:
+                self._add(
+                    ctx, service,
+                    title=title,
+                    severity=severity,
+                    detail=f"Chemin {path} accessible sans authentification (HTTP {response.status}).",
+                    evidence=f"GET {url} -> HTTP {response.status}, {len(response.body)} octet(s) reçus",
+                    vector=VECTOR_ADMIN,
+                    refs=["T1133", "T1078"],
+                    remediation=(
+                        "Restreindre l'accès par VPN ou liste d'IP source, activer le MFA, "
+                        "et supprimer les consoles ou dépôts inutilisés."
+                    ),
+                    steps=[f"curl -sS -o /dev/null -w '%{{http_code}}' {url}"],
+                )
+                continue
             self._add(
                 ctx, service,
-                title=title,
-                severity=severity if exposed else "low",
+                title=f"Chemin sensible présent mais protégé (HTTP {response.status})",
+                severity="info",
                 detail=(
-                    f"Chemin {path} présent (HTTP {response.status}). "
-                    + ("Accessible sans authentification." if exposed else "Protégé par authentification, mais exposé à Internet.")
+                    f"Chemin {path} présent mais refusé (HTTP {response.status}). Le contrôle "
+                    "d'accès fonctionne : aucun contenu n'a été obtenu, donc aucun impact n'est "
+                    "démontré. Ce constat documente la surface exposée, il ne constitue pas une "
+                    "vulnérabilité en soi."
                 ),
                 evidence=f"GET {url} -> HTTP {response.status}, {len(response.body)} octet(s) reçus",
-                vector=VECTOR_ADMIN,
-                refs=["T1133", "T1078"],
+                vector=None,
+                refs=["T1595"],
                 remediation=(
-                    "Restreindre l'accès par VPN ou liste d'IP source, activer le MFA, "
-                    "et supprimer les consoles ou dépôts inutilisés."
+                    "Aucune action requise si l'accès est légitimement restreint ; vérifier que la "
+                    "restriction est bien appliquée. Supprimer la fonctionnalité si elle est inutile."
                 ),
                 steps=[f"curl -sS -o /dev/null -w '%{{http_code}}' {url}"],
             )
@@ -296,25 +325,45 @@ class WebProbe(Module):
         severity: str,
         detail: str,
         evidence: str,
-        vector: str,
+        vector: str | None,
         refs: Iterable[str],
         remediation: str,
         steps: list[str],
     ) -> None:
+        """Enregistre un constat issu d'une observation réelle.
+
+        ``vector`` est le vecteur CVSS qui décrit **ce qui a été observé**.
+        Quand aucun impact n'est démontré, passer ``None`` : le constat reste
+        alors informatif et le rapport n'affiche aucun score mesuré, plutôt
+        qu'un score élevé démenti par la preuve.
+
+        Le score calculé est stocké sur le :class:`Finding` (champ ``cvss``),
+        ce qui garantit la cohérence entre le détail (« CVSS 5.4 ») et la ligne
+        CVSS du rapport (« 5.4 (mesuré) »).
+        """
         from core.cvss import CvssError, base_score, describe_vector, severity_from_score
         from core.redact import redact_text
 
-        try:
-            score = base_score(vector)
+        score: float | None = None
+        if vector is None:
+            cvss_line = "aucun impact démontré : aucun score CVSS attribué"
+        else:
+            try:
+                score = base_score(vector)
+                cvss_line = f"CVSS {score:.1f} — {describe_vector(vector)}"
+            except CvssError:
+                cvss_line = "CVSS non calculé"
+
+        # Avec un vecteur, la sévérité dérive du score (étiquette et CVSS
+        # cohérents) ; sans vecteur, la sévérité déclarée fait foi.
+        if score is not None:
             severity = severity_from_score(score)
-            cvss_line = f"CVSS {score:.1f} — {describe_vector(vector)}"
-        except CvssError:
-            cvss_line = "CVSS non calculé"
 
         ctx.add_finding(Finding(
             host=service.host,
             title=title,
             severity=severity,
+            cvss=score,
             detail=f"{detail} ({cvss_line})",
             evidence=redact_text(f"{service.key()} | {evidence}"),
             source_module=self.name,

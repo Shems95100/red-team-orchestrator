@@ -11,7 +11,8 @@ Durcissements apportés :
 * **contrôle du code retour et de ``stderr``** : un nmap qui échoue (droits
   insuffisants, cible morte) est journalisé, plus confondu avec « aucun port
   ouvert » ;
-* **parsing XML protégé** : refus des DTD/entités (XXE / billion laughs) et
+* **parsing XML protégé** : refus des déclarations d'entité (XXE / billion
+  laughs), DOCTYPE légitime ``nmaprun`` tolérée puis retirée avant analyse, et
   capture de ``ET.ParseError`` pour ne pas perdre les hôtes suivants ;
 * **``-Pn``** activé : en test de pentest, une cible qui filtre l'ICMP ne doit
   pas produire un faux négatif silencieux ;
@@ -35,6 +36,15 @@ from modules.base import Module
 
 #: Un nom d'hôte valide, sans caractère de contrôle ni option.
 SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]{1,253}$")
+
+#: Taille maximale de XML acceptée (un hôte très bavard reste sous 32 Mo).
+MAX_XML_BYTES = 32 * 1024 * 1024
+
+#: Déclaration DOCTYPE : on ne garde que le nom d'élément racine.
+DOCTYPE_RE = re.compile(rb"<!DOCTYPE\s+([A-Za-z0-9_.:\-]+)", re.IGNORECASE)
+
+#: Toute déclaration d'entité est refusée (XXE, billion laughs, expansion).
+ENTITY_RE = re.compile(rb"<!ENTITY", re.IGNORECASE)
 
 
 def is_safe_target(target: str) -> bool:
@@ -132,7 +142,12 @@ class NmapRecon(Module):
             ctx.log(self.name, f"Scan : {' '.join(cmd)}")
             try:
                 result = subprocess.run(
-                    cmd, check=False, capture_output=True, text=True, timeout=self.timeout
+                    cmd, check=False, capture_output=True, text=True, timeout=self.timeout,
+                    # Windows : quand le processus parent n'a pas de stdin valide
+                    # (exécution pipée, service, GUI), l'héritage du descripteur 0
+                    # fait échouer CreateProcess avec WinError 6 « Descripteur non
+                    # valide ». Un stdin explicite rend l'appel portable.
+                    stdin=subprocess.DEVNULL,
                 )
             except subprocess.TimeoutExpired:
                 ctx.log(self.name, f"Timeout après {self.timeout}s sur {address}")
@@ -152,14 +167,38 @@ class NmapRecon(Module):
             self._parse(ctx, address, xml_path)
 
     def _parse(self, ctx: Context, address: str, xml_path: Path) -> None:
-        """Parse le XML nmap en refusant toute DTD (anti-XXE)."""
+        """Parse le XML nmap en neutralisant le vecteur XXE.
+
+        nmap écrit *toujours* ``<!DOCTYPE nmaprun>`` : refuser toute DTD, comme
+        le faisait la version précédente, rejetait donc **tous** les scans réels
+        et rendait la recon définitivement vide (faux négatif silencieux).
+
+        Le vrai risque n'est pas la DOCTYPE mais les **déclarations d'entité**
+        (XXE, expansion). On refuse donc :
+
+        * toute ``<!ENTITY`` ;
+        * toute DOCTYPE dont la racine n'est pas ``nmaprun`` ;
+        * un XML anormalement gros.
+
+        La DOCTYPE légitime est ensuite **retirée** avant analyse : le document
+        confié à :mod:`xml.etree` ne contient plus aucune DTD.
+        """
         raw = xml_path.read_bytes()
-        head = raw[:4096].lower()
-        if b"<!doctype" in head or b"<!entity" in raw.lower():
-            ctx.log(self.name, f"XML nmap refusé (DTD/entité détectée) pour {address}")
+        if len(raw) > MAX_XML_BYTES:
+            ctx.log(self.name, f"XML nmap trop volumineux ({len(raw)} o) pour {address}")
             return
+        if ENTITY_RE.search(raw):
+            ctx.log(self.name, f"XML nmap refusé (déclaration d'entité) pour {address}")
+            return
+        doctype = DOCTYPE_RE.search(raw)
+        if doctype is not None:
+            if doctype.group(1).lower() != b"nmaprun":
+                ctx.log(self.name, f"XML nmap refusé (DOCTYPE inattendu) pour {address}")
+                return
+            end = raw.find(b">", doctype.end())
+            raw = raw[: doctype.start()] + raw[end + 1 :] if end != -1 else raw
         try:
-            root = ET.fromstring(raw)  # noqa: S314 — DTD déjà refusée ci-dessus
+            root = ET.fromstring(raw)  # noqa: S314 — entités et DTD neutralisées ci-dessus
         except ET.ParseError as exc:
             ctx.log(self.name, f"XML nmap illisible pour {address} : {exc}")
             return

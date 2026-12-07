@@ -276,7 +276,9 @@ class RedTeamLauncherGUI:
                 if os.name == "nt":
                     os.startfile(str(candidate))
                 else:
-                    subprocess.run(["xdg-open", str(candidate)], check=False)
+                    subprocess.run(["xdg-open", str(candidate)], check=False,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
             except Exception as exc:
                 messagebox.showerror("Erreur", f"Impossible d'ouvrir le rapport : {exc}")
         else:
@@ -308,7 +310,10 @@ class RedTeamLauncherGUI:
             nvd_key = self.nvd_key_var.get().strip()
             if nvd_key:
                 env["RTO_NVD_API_KEY"] = nvd_key
+            # stdin=DEVNULL : une application GUI Windows n'a pas de descripteur 0
+            # valide, et l'hériter fait échouer le lancement (WinError 6).
             self.proc = subprocess.Popen(command, cwd=str(ROOT_DIR), env=env,
+                                         stdin=subprocess.DEVNULL,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          text=True, bufsize=1)
             self._stream_output(self.proc)
