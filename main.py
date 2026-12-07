@@ -31,6 +31,7 @@ from modules.ai_planner import AiPlanner
 from modules.audit_notice import AuditNotice
 from modules.base import Module
 from modules.check_default_creds import DefaultCredsHTTP
+from modules.command_injection import CommandInjection
 from modules.cve_lookup import CveLookup
 from modules.enum_ad import AdEnum
 from modules.enum_http import HttpEnum
@@ -189,6 +190,7 @@ def build_modules(
         InvestigationModule(),                 # phase vuln : confirme les findings (anti-faux-positif)
         DefaultCredsHTTP(stealth=stealth),     # phase exploit (exemple / template)
         WebInjection(stealth=stealth),         # phase exploit (SQLi/XSS prouvées)
+        CommandInjection(stealth=stealth),     # phase exploit (RCE prouvée par jeton echo)
         ExploitSSH(stealth=stealth),           # phase exploit (SSH)
         ExploitWeb(stealth=stealth),           # phase exploit (web)
         PostExploit(
