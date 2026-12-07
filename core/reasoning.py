@@ -97,7 +97,13 @@ CAPABILITY_TACTIC = {
     "credential_access": ("Credential Access", "T1078"),
     "remote_access": ("Initial Access", "T1133"),
     "exploitation": ("Initial Access", "T1190"),
-    "configuration_weakness": ("Privilege Escalation", "T1068"),
+    # Une mauvaise configuration exploitable sur un service exposé sert d'abord
+    # à *entrer* (T1190, exploitation d'une application exposée). L'étiqueter
+    # « Privilege Escalation » (T1068) était trompeur : une absence d'en-têtes
+    # de sécurité n'élève aucun privilège.
+    "configuration_weakness": ("Initial Access", "T1190"),
+    #: Durcissement incomplet : n'ouvre aucun chemin à lui seul.
+    "hardening": ("Defense Evasion", "T1562"),
     "execution": ("Execution", "T1059"),
     "lateral_movement": ("Lateral Movement", "T1021"),
     "data_access": ("Collection", "T1005"),

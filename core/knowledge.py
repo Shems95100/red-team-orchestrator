@@ -279,6 +279,11 @@ HTTP_HEADERS = HypothesisTemplate(
     key="http-missing-headers",
     title="En-têtes de sécurité HTTP manquants",
     category="misconfig",
+    #: Une absence d'en-têtes de sécurité ne donne **aucun** accès : c'est une
+    #: faiblesse de durcissement, pas un point d'entrée. La classer comme telle
+    #: produisait un chemin « Compromission de l'hôte » de probabilité 96 % alors
+    #: que rien n'avait été compromis.
+    capability="hardening",
     vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N",
     prior=0.75,
     check="Absence de Content-Security-Policy, HSTS, X-Content-Type-Options.",
