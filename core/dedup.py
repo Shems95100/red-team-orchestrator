@@ -31,7 +31,8 @@ On garde le finding le plus **grave** comme porteur, puis on enrichit :
 sévérité la pire, CVSS réel max, confiance la plus haute (une preuve confirmée
 ne doit pas être écrasée par une observation « tentative »), et concaténation
 des preuves distinctes. Les sources fusionnées sont tracées dans
-``merged_from`` : le rapport peut dire « constat croisé par 2 modules » au lieu
+``merged_from`` / ``merged_count`` : le rapport peut dire « constat croisé »
+(modules différents) et « N occurrences fusionnées » au lieu
 de cacher la fusion.
 
 Ce qui n'est **pas** fusionné
@@ -132,6 +133,22 @@ def _same_cause(left: Finding, right: Finding) -> bool:
     return similarity(tokens_a, tokens_b) >= SIMILARITY_THRESHOLD
 
 
+#: Nombre maximal de lignes de preuve après fusion. Assez large pour couvrir
+#: plusieurs ports d'une même cible, assez court pour rester lisible.
+MAX_MERGED_EVIDENCE = 8
+
+#: Motif d'un couple hôte:port (ou d'une URL avec port) dans une ligne de preuve.
+_PORT_RE = re.compile(r"(?::|/)(\d{2,5})(?:/|\s|$)")
+
+
+def _mentions_new_target(line: str, kept: list[str]) -> bool:
+    """La ligne cite-t-elle un port absent des preuves déjà conservées ?"""
+    known: set[str] = set()
+    for existing in kept:
+        known.update(_PORT_RE.findall(existing))
+    return any(port not in known for port in _PORT_RE.findall(line))
+
+
 def _merge_into(target: Finding, other: Finding) -> None:
     """Enrichit ``target`` avec les informations de ``other``, sans rien perdre."""
     # Sévérité : on garde la pire des deux.
@@ -143,20 +160,31 @@ def _merge_into(target: Finding, other: Finding) -> None:
     # Confiance : la meilleure preuve gagne (« refuted » reste le plus faible).
     if CONFIDENCE_RANK.get(other.confidence, 0) > CONFIDENCE_RANK.get(target.confidence, 0):
         target.confidence = other.confidence
-    # Preuves : on ajoute la ligne si elle apporte une information nouvelle.
+    # Preuves : on ajoute les lignes qui apportent une information nouvelle.
+    # Le plafond précédent (3) faisait perdre la cible d'un constat fusionné :
+    # « en-têtes manquants » observé sur 8080 **et** 8181 ne gardait que le 8080,
+    # alors que le finding prétendait couvrir l'hôte. On borne plus haut, et on
+    # ajoute en priorité les lignes qui nomment une cible pas encore citée.
     others = [line.strip() for line in other.evidence.split("|") if line.strip()]
     kept = [line.strip() for line in target.evidence.split("|") if line.strip()]
-    for line in others:
-        if line not in kept and len(kept) < 3:
-            kept.append(line)
+    fresh = [line for line in others if line not in kept]
+    fresh.sort(key=lambda line: 0 if _mentions_new_target(line, kept) else 1)
+    for line in fresh:
+        if len(kept) >= MAX_MERGED_EVIDENCE:
+            break
+        kept.append(line)
     target.evidence = " | ".join(kept)
     # Références MITRE : union, sans doublon.
     for ref in other.attack_refs:
         if ref not in target.attack_refs:
             target.attack_refs.append(ref)
-    # Traçabilité de la fusion.
+    # Traçabilité : on compte les occurrences absorbées, et on ne cite que les
+    # modules **autres** que celui du porteur. Sans cette distinction, un constat
+    # fusionné avec lui-même affichait « croisé avec 1 autre module (smb-enum) »
+    # en se citant comme source — un artefact qui décrédibilise la preuve.
+    target.merged_count += 1 + other.merged_count
     for source in [other.source_module, *other.merged_from]:
-        if source and source not in target.merged_from:
+        if source and source != target.source_module and source not in target.merged_from:
             target.merged_from.append(source)
     if other.detail and other.detail not in target.detail:
         target.detail = f"{target.detail} {other.detail}".strip()
@@ -218,6 +246,7 @@ def duplicates(ctx: Context) -> list[tuple[str, str]]:
 
 __all__ = [
     "CONFIDENCE_RANK",
+    "MAX_MERGED_EVIDENCE",
     "SEVERITY_RANK",
     "SIMILARITY_THRESHOLD",
     "dedupe",

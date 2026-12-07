@@ -81,7 +81,9 @@ def test_nmap_scan_is_invoked_with_explicit_stdin(recorder) -> None:
 def test_smb_null_session_is_invoked_with_explicit_stdin(recorder) -> None:
     """smbclient doit passer un stdin explicite lui aussi."""
     ctx = Context()
-    SmbEnum()._smbclient_shares(ctx, "10.10.10.10")
+    # Le port est explicite : smbclient doit interroger le port réellement
+    # découvert, pas le 445 par défaut (lab Docker = port publié en haut).
+    SmbEnum()._smbclient_shares(ctx, "10.10.10.10", 4445)
 
     _assert_devnull_stdin(recorder)
     assert recorder.calls[0][0][0] == "smbclient"
@@ -90,7 +92,7 @@ def test_smb_null_session_is_invoked_with_explicit_stdin(recorder) -> None:
 def test_nmap_smb_scripts_are_invoked_with_explicit_stdin(recorder) -> None:
     """Les scripts SMB de nmap suivent la même règle."""
     ctx = Context()
-    SmbEnum()._nmap_smb(ctx, "10.10.10.10")
+    SmbEnum()._nmap_smb(ctx, "10.10.10.10", [4445])
 
     _assert_devnull_stdin(recorder)
     assert "--script=" in " ".join(recorder.calls[0][0])

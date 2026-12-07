@@ -24,6 +24,8 @@ allowed_ports:
   - 3307   # MySQL
   - 5433   # PostgreSQL
   - 8181   # Tomcat
+  - 4445   # SMB (445 redirigé : Windows occupe déjà 445 en local)
+  - 4139   # NetBIOS (139 redirigé pour la même raison)
 
 allowed_protocols:
   - tcp

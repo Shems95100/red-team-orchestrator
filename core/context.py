@@ -29,6 +29,11 @@ class Service:
     name: str = ""          # ex: "http", "ssh", "ftp"
     product: str = ""       # ex: "Apache httpd"
     version: str = ""       # ex: "2.4.49"
+    #: Comment le service a été identifié (attribut ``method`` de nmap) :
+    #: ``"probed"`` = réponse réelle du service, ``"table"`` = simple
+    #: correspondance de numéro de port. Un service ``table`` n'est qu'une
+    #: hypothèse : on doit le confirmer avant de le traiter comme un fait.
+    method: str = ""
     banner: str = ""
     criticality: str = "medium"  # low | medium | high | critical
 
@@ -66,8 +71,13 @@ class Finding:
     #: Deux findings de même clé sur le même hôte sont fusionnés par core.dedup ;
     #: c'est plus fiable qu'une heuristique sur le titre.
     dedup_key: str = ""
-    #: Modules dont le constat a été absorbé lors d'une fusion (traçabilité).
+    #: Modules **différents** dont le constat a été absorbé lors d'une fusion.
+    #: Un module n'est jamais cité lui-même : voir ``merged_count``.
     merged_from: list[str] = field(default_factory=list)
+    #: Nombre d'occurrences absorbées, tous modules confondus. Distinct de
+    #: ``merged_from`` : deux constats du **même** module sur deux ports sont
+    #: bien deux observations fusionnées, sans qu'un autre module soit en cause.
+    merged_count: int = 0
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

@@ -53,6 +53,12 @@ services:
     container_name: rto-metasploitable
     restart: "no"
     profiles: ["metasploitable"]
+    # L'image termine son entrypoint par un shell interactif : sans terminal,
+    # bash sort aussitôt et le conteneur s'arrête. On démarre les services puis
+    # on garde un processus d'attente au premier plan.
+    stdin_open: true
+    tty: true
+    command: ["sh", "-c", "/bin/services.sh && exec tail -f /dev/null"]
     ports:
       - "127.0.0.1:2121:21"
       - "127.0.0.1:2222:22"
@@ -60,3 +66,7 @@ services:
       - "127.0.0.1:3307:3306"
       - "127.0.0.1:5433:5432"
       - "127.0.0.1:8181:8180"
+      # SMB/NetBIOS : ports hauts côté hôte, car Windows écoute déjà sur
+      # 127.0.0.1:445 et 139. Le lab reste sur la boucle locale.
+      - "127.0.0.1:4445:445"
+      - "127.0.0.1:4139:139"

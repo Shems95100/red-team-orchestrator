@@ -1,7 +1,11 @@
 """
-enum_smb.py — Phase enum : énumération SMB / Active Directory (Windows).
+enum_smb.py — Phase enum : énumération SMB / Active Directory (Windows ou Samba).
 
-Se déclenche si la recon a trouvé du SMB (445/tcp) ou NetBIOS (139/tcp).
+Se déclenche si la recon a trouvé du SMB (445/tcp, 139/tcp) **ou** si un service
+n'a pas pu être identifié : le module tente alors une négociation SMB1 minimale
+pour trancher. C'est indispensable dans un lab Docker, où le 445 du conteneur est
+publié sur un port haut (127.0.0.1:4445) et où nmap n'ose pas nommer le service.
+
 Orchestration d'outils existants :
   - nmap avec les scripts smb-os-discovery / smb-enum-shares / smb-enum-users
   - smbclient -L (listing de partages en session null) si disponible
@@ -16,12 +20,77 @@ from __future__ import annotations
 
 import re
 import shutil
+import socket
 import subprocess
 
 from core.context import Context, Finding
-from core.scope import Scope, guard
+from core.scope import Scope, ScopeViolation, guard
 from core.stealth import StealthProfile, get_profile
 from modules.base import Module
+
+#: Ports canoniques de SMB / NetBIOS.
+SMB_PORTS = (445, 139)
+
+#: Noms de service qui désignent SMB dans une sortie nmap.
+SMB_NAME_HINTS = ("microsoft-ds", "netbios-ssn", "smb", "netbios")
+
+#: Noms rendus par nmap quand il n'a pas su identifier le service.
+UNIDENTIFIED_NAMES = ("", "unknown", "tcpwrapped", "unidentified")
+
+#: Nombre maximal de ports « non identifiés » sondés par hôte.
+MAX_UNKNOWN_PROBES = 8
+
+#: Délai d'une sonde de négociation SMB (s).
+PROBE_TIMEOUT = 3.0
+
+# Corps de la requête SMB_COM_NEGOTIATE (dialecte NT LM 0.12).
+_SMB1_BODY = (
+    b"\xffSMB"              # protocole SMB1
+    b"\x72"                 # commande : SMB_COM_NEGOTIATE
+    b"\x00\x00\x00\x00"     # status
+    b"\x18"                 # flags
+    b"\x53\xc8"             # flags2
+    b"\x00\x00"             # PID high
+    b"\x00\x00\x00\x00\x00\x00\x00\x00"  # signature (8 octets)
+    b"\x00\x00"             # réservé
+    b"\x00\x00"             # TID
+    b"\xfe\xff"             # PID
+    b"\x00\x00"             # UID
+    b"\x00\x00"             # MID
+    b"\x00"                 # word count
+    b"\x0c\x00"             # byte count = 12
+    b"\x02NT LM 0.12\x00"   # dialecte proposé
+)
+
+#: Trame complète : en-tête de session NetBIOS + négociation SMB1.
+SMB1_NEGOTIATE = b"\x00" + len(_SMB1_BODY).to_bytes(3, "big") + _SMB1_BODY
+
+
+def smb_negotiate(host: str, port: int, timeout: float = PROBE_TIMEOUT) -> str | None:
+    """Vérifie par le protocole qu'un service parle SMB.
+
+    On envoie une négociation SMB1 minimale : seul un vrai serveur SMB répond
+    par un en-tête ``\\xffSMB`` (SMB1) ou ``\\xfeSMB`` (SMB2). C'est une preuve
+    protocolaire, pas une déduction sur un numéro de port : indispensable quand
+    SMB écoute sur un port haut.
+
+    Retourne une bannière courte si SMB est confirmé, ``None`` sinon.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.sendall(SMB1_NEGOTIATE)
+            sock.settimeout(timeout)
+            data = sock.recv(1024)
+    except OSError:
+        return None
+    if len(data) < 9:
+        return None
+    body = data[4:] if data[:1] == b"\x00" else data
+    if body.startswith(b"\xffSMB"):
+        return "SMB1"
+    if body.startswith(b"\xfeSMB"):
+        return "SMB2"
+    return None
 
 
 class SmbEnum(Module):
@@ -32,32 +101,156 @@ class SmbEnum(Module):
     def __init__(self, stealth: StealthProfile | None = None):
         self.stealth = stealth or get_profile("quiet")
 
+    # ------------------------------------------------------------------ #
     def should_run(self, ctx: Context) -> bool:
-        return any(
-            svc.port in (445, 139) or svc.name in ("microsoft-ds", "netbios-ssn", "smb")
-            for svc in ctx.all_services()
-        )
+        if any(self._looks_like_smb(svc) for svc in ctx.all_services()):
+            return True
+        # Aucun SMB nommé : reste-t-il un port qu'on n'a pas su identifier ?
+        return any(self._is_unidentified(svc) for svc in ctx.all_services())
+
+    @staticmethod
+    def _looks_like_smb(svc) -> bool:
+        name = (svc.name or "").lower()
+        if svc.port in SMB_PORTS or name in SMB_NAME_HINTS:
+            return True
+        blob = f"{svc.product} {svc.version} {svc.banner}".lower()
+        return "samba" in blob or "smb" in blob
+
+    @staticmethod
+    def _is_unidentified(svc) -> bool:
+        """Le service n'a-t-il **pas** été réellement identifié ?
+
+        Trois cas : nmap n'a rien reconnu, il a rendu un nom ambigu, ou il s'est
+        contenté d'une correspondance de numéro de port (``method="table"``).
+        Ce dernier cas est décisif : sur un port publié en haut par Docker,
+        nmap annonce « upnotifyp » parce que le 4445 figure dans sa table —
+        c'est une coïncidence de numéro, pas une observation.
+        """
+        name = (svc.name or "").lower()
+        if name in UNIDENTIFIED_NAMES or name.endswith("?"):
+            return True
+        return (svc.method or "").lower() == "table"
 
     def run(self, ctx: Context, scope: Scope) -> None:
-        hosts_with_smb = {
-            svc.host for svc in ctx.all_services()
-            if svc.port in (445, 139) or svc.name in ("microsoft-ds", "netbios-ssn", "smb")
-        }
-        for host in hosts_with_smb:
-            # Le port fait partie de la décision : `allowed_ports` doit s'appliquer
-            # aux scripts SMB comme au reste (correctif d'audit).
-            for port in sorted({svc.port for svc in ctx.all_services() if svc.host == host and svc.port in (139, 445)}):
-                guard(scope, host, port=port)
+        for host in sorted({svc.host for svc in ctx.all_services()}):
+            ports = self._smb_ports(ctx, scope, host)
+            if not ports:
+                continue
+            for port in ports:
+                try:
+                    guard(scope, host, port=port)
+                except ScopeViolation:
+                    ctx.log(self.name, f"SMB {host}:{port} hors périmètre, ignoré.")
+                    continue
             self.stealth.sleep()
-            self._nmap_smb(ctx, host)
-            self._smbclient_shares(ctx, host)
+            if any(port in SMB_PORTS for port in ports):
+                self._nmap_smb(ctx, host, ports)
+            else:
+                ctx.log(
+                    self.name,
+                    f"SMB sur port non standard {ports} : scripts nmap non applicables "
+                    "(nmap les restreint à 139/445), smbclient utilisé si présent.",
+                )
+            self._smbclient_shares(ctx, host, ports[0])
 
-    def _nmap_smb(self, ctx: Context, host: str) -> None:
+    # ------------------------------------------------------------------ #
+    def _smb_ports(self, ctx: Context, scope: Scope, host: str) -> list[int]:
+        """Ports SMB de l'hôte : ceux déjà identifiés, sinon découverte active."""
+        services = [svc for svc in ctx.all_services() if svc.host == host]
+        known = sorted({svc.port for svc in services if self._looks_like_smb(svc)})
+        if known:
+            return known
+        return self._discover_ports(ctx, scope, host, services)
+
+    def _discover_ports(self, ctx: Context, scope: Scope, host: str, services) -> list[int]:
+        """Sonde les ports non identifiés : négociation SMB1 = preuve."""
+        suspects = [svc for svc in services if self._is_unidentified(svc)][:MAX_UNKNOWN_PROBES]
+        if not suspects:
+            return []
+        found: list[int] = []
+        for svc in suspects:
+            try:
+                guard(scope, host, port=svc.port)
+            except ScopeViolation:
+                continue
+            self.stealth.sleep()
+            banner = smb_negotiate(host, svc.port)
+            if banner is None:
+                continue
+            found.append(svc.port)
+            # Le service est désormais identifié par preuve : on corrige le contexte
+            # pour que les modules suivants (AD, winrm) raisonnent juste.
+            if self._is_unidentified(svc):
+                svc.name = "microsoft-ds"
+            svc.banner = svc.banner or f"{banner} (négociation SMB acceptée)"
+            ctx.log(self.name, f"SMB confirmé par négociation sur {host}:{svc.port} ({banner}).")
+            if banner == "SMB1":
+                self._report_smb1(ctx, host, svc.port)
+            ctx.add_finding(Finding(
+                host=host,
+                title=f"Service SMB exposé sur un port non standard ({svc.port})",
+                severity="low",
+                detail=(
+                    f"Le port {svc.port} répond à une négociation SMB ({banner}) alors que la "
+                    "reconnaissance ne l'avait pas identifié. Déplacer SMB sur un port haut "
+                    "n'est pas une mesure de sécurité : le service reste joignable, et il "
+                    "échappe ainsi à une supervision qui ne surveille que 445."
+                ),
+                evidence=f"négociation SMB acceptée sur {host}:{svc.port} ({banner})",
+                source_module=self.name,
+                confidence="firm",
+                attack_refs=["T1135", "T1018"],
+                dedup_key=f"smb-nonstandard-port:{svc.port}",
+                remediation=(
+                    "Filtrer SMB au pare-feu (jamais exposé hors du réseau d'administration), "
+                    "et ne pas compter sur un changement de port comme mesure de sécurité."
+                ),
+            ))
+        return found
+
+    def _report_smb1(self, ctx: Context, host: str, port: int) -> None:
+        """Signale l'acceptation de SMB1 : protocole obsolète, à désactiver.
+
+        Le fait observé est précis : le serveur a répondu à une négociation SMB1
+        avec un en-tête SMB1. Cela ne prouve pas qu'une opération SMB1 aboutira
+        (le serveur peut refuser plus loin), mais l'acceptation du dialecte est
+        déjà un défaut : SMB1 est déprécié, vulnérable au relais et supprimé par
+        défaut des systèmes récents.
+        """
+        ctx.add_finding(Finding(
+            host=host,
+            title="Dialecte SMB1 accepté par le serveur",
+            severity="medium",
+            detail=(
+                "Le serveur répond à une négociation SMB1 (dialecte NT LM 0.12), ce qui "
+                "indique un SMB1 encore activé. SMB1 est déprécié : absence de signature "
+                "obligatoire côté client, vecteur de relais NTLM et d'exploits historiques "
+                "(EternalBlue), désactivé par défaut sur les systèmes à jour."
+            ),
+            evidence=f"négociation SMB1 acceptée sur {host}:{port} (réponse SMB1 du serveur)",
+            source_module=self.name,
+            confidence="firm",
+            attack_refs=["T1210", "T1135"],
+            dedup_key="smb1-accepted",
+            remediation=(
+                "Désactiver SMB1 (Windows : fonctionnalité SMB1 supprimée / GPO ; "
+                "Samba : « server min protocol = SMB2_02 »), imposer la signature SMB "
+                "et limiter SMB au réseau d'administration."
+            ),
+            steps=[
+                f"nmap -p {port} --script smb-security-mode {host}",
+                "Vérifier la version négociée avec un client SMB2/SMB3 uniquement",
+            ],
+        ))
+
+    # ------------------------------------------------------------------ #
+    def _nmap_smb(self, ctx: Context, host: str, ports: list[int]) -> None:
         if not shutil.which("nmap"):
             ctx.log(self.name, "nmap introuvable, scripts SMB ignorés.")
             return
         scripts = "smb-os-discovery,smb-enum-shares,smb-enum-users,smb-security-mode"
-        cmd = ["nmap", "-p", "139,445", f"--script={scripts}",
+        port_arg = ",".join(str(port) for port in sorted(ports))
+        cmd = ["nmap", "-p", port_arg, f"--script={scripts}",
                f"-T{self.stealth.nmap_timing}", "-Pn", host]
         ctx.log(self.name, f"nmap SMB : {' '.join(cmd)}")
         try:
@@ -103,11 +296,11 @@ class SmbEnum(Module):
                 remediation="Activer et imposer la signature SMB (SMB signing) sur les hôtes et le domaine.",
             ))
 
-    def _smbclient_shares(self, ctx: Context, host: str) -> None:
+    def _smbclient_shares(self, ctx: Context, host: str, port: int) -> None:
         if not shutil.which("smbclient"):
             return  # optionnel
         self.stealth.sleep()
-        cmd = ["smbclient", "-L", f"//{host}", "-N"]  # -N = session null (sans mot de passe)
+        cmd = ["smbclient", "-L", f"//{host}", "-p", str(port), "-N"]  # -N = session null
         ctx.log(self.name, f"smbclient : {' '.join(cmd)}")
         try:
             res = subprocess.run(cmd, check=False, capture_output=True, text=True,

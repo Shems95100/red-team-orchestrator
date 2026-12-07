@@ -223,8 +223,11 @@ class NmapRecon(Module):
                     name=(svc_el.get("name", "") if svc_el is not None else ""),
                     product=(svc_el.get("product", "") if svc_el is not None else ""),
                     version=(svc_el.get("version", "") if svc_el is not None else ""),
+                    method=(svc_el.get("method", "") if svc_el is not None else ""),
                 )
                 host.services.append(svc)
                 count += 1
-                ctx.log(self.name, f"Ouvert {address}:{portid} -> {svc.name} {svc.product} {svc.version}".rstrip())
+                hint = " (hypothèse de port)" if svc.method == "table" else ""
+                ctx.log(self.name,
+                        f"Ouvert {address}:{portid} -> {svc.name} {svc.product} {svc.version}{hint}".rstrip())
         ctx.log(self.name, f"{count} service(s) ouvert(s) sur {address}")

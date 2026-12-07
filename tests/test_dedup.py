@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from core.context import Context, Finding
 from core.dedup import (
+    MAX_MERGED_EVIDENCE,
     dedupe,
     duplicates,
     similarity,
@@ -172,6 +173,38 @@ class TestMergeSemantics:
         assert merged.merged_from == ["http-enum"]
         assert any(entry["module"] == "dedup" for entry in ctx.timeline), "la fusion doit être journalisée"
 
+    def test_same_module_merge_does_not_cite_itself(self):
+        """Un module ne doit jamais apparaître comme « autre module » de son propre constat.
+
+        Cas réel (lab metasploitable) : Samba écoutait sur deux ports publiés, et le
+        constat fusionné affichait « croisé avec 1 autre module (smb-enum) » alors
+        que sa source était smb-enum — un artefact qui donne l'impression d'un
+        croisement de preuves là où il n'y avait qu'un doublon interne.
+        """
+        ctx = _ctx(
+            Finding(host=HOST, title="Dialecte SMB1 accepté", severity="medium",
+                    source_module="smb-enum", dedup_key="smb1-accepted",
+                    evidence="négociation SMB1 sur 4445"),
+            Finding(host=HOST, title="Dialecte SMB1 accepté", severity="medium",
+                    source_module="smb-enum", dedup_key="smb1-accepted",
+                    evidence="négociation SMB1 sur 4139"),
+        )
+        dedupe(ctx)
+        merged = ctx.findings[0]
+        assert merged.merged_count == 1, "l'occurrence absorbée doit être comptée"
+        assert merged.merged_from == [], "un module ne se cite pas lui-même"
+
+    def test_merged_count_accumulates_across_three_occurrences(self):
+        ctx = _ctx(*[
+            Finding(host=HOST, title="En-têtes de sécurité manquants", severity="low",
+                    source_module=module, dedup_key="k")
+            for module in ("web-probe", "http-enum", "nmap-vuln")
+        ])
+        dedupe(ctx)
+        merged = ctx.findings[0]
+        assert merged.merged_count == 2
+        assert sorted(merged.merged_from) == ["http-enum", "nmap-vuln"]
+
     def test_evidence_lines_are_combined(self):
         """Les preuves des deux modules sont conservées, la répétition exacte non."""
         ctx = _ctx(
@@ -209,8 +242,28 @@ class TestMergeSemantics:
         assert "absents : CSP, HSTS" in evidence
         assert "manquants : CSP" in evidence
 
+    def test_evidence_keeps_every_distinct_target(self):
+        """Cas réel : le même défaut sur deux ports doit garder la trace des deux.
+
+        Défaut observé sur le lab : « en-têtes manquants » constaté sur 8080 et 8181,
+        fusionné en ne gardant que le 8080. Le rapport affirmait donc couvrir la cible
+        en n'en montrant qu'une partie.
+        """
+        ctx = _ctx(
+            Finding(host=HOST, title="En-têtes de sécurité HTTP manquants",
+                    severity="medium", source_module="web-probe", dedup_key="k",
+                    evidence="127.0.0.1:8080/tcp | GET http://127.0.0.1:8080/ -> HTTP 200 | absents : CSP"),
+            Finding(host=HOST, title="En-têtes de sécurité HTTP manquants",
+                    severity="medium", source_module="web-probe", dedup_key="k",
+                    evidence="127.0.0.1:8181/tcp | GET http://127.0.0.1:8181/ -> HTTP 200 | absents : CSP"),
+        )
+        dedupe(ctx)
+        evidence = ctx.findings[0].evidence
+        assert "8080" in evidence
+        assert "8181" in evidence, "le second port ne doit pas disparaître de la preuve"
+
     def test_evidence_is_capped(self):
-        """La preuve fusionnée reste lisible : au plus trois lignes."""
+        """La preuve fusionnée reste lisible : au plus huit lignes."""
         ctx = _ctx(
             Finding(host=HOST, title="En-têtes manquants", severity="low",
                     source_module="a", dedup_key="k", evidence="preuve 1"),
@@ -222,7 +275,7 @@ class TestMergeSemantics:
                     source_module="d", dedup_key="k", evidence="preuve 4"),
         )
         dedupe(ctx)
-        assert len(ctx.findings[0].evidence.split(" | ")) <= 3
+        assert len(ctx.findings[0].evidence.split(" | ")) <= MAX_MERGED_EVIDENCE
 
     def test_dedupe_is_idempotent(self):
         ctx = _ctx(

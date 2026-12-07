@@ -156,9 +156,10 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
         pdf.set_text_color(0)
         pdf.set_font("Helvetica", "", 10)
         _mc(pdf, 5, _latin1(f"Hote : {f.host}  |  Confiance : {CONF_LABEL.get(f.confidence, f.confidence)}"))
-        if f.merged_from:
-            _mc(pdf, 5, _latin1(f"Constat croise : {len(f.merged_from)} autre(s) module(s) "
-                               f"({', '.join(f.merged_from)})"))
+        if f.merged_count:
+            details = f" ({', '.join(f.merged_from)})" if f.merged_from else ""
+            _mc(pdf, 5, _latin1(f"Constat croise : {f.merged_count} occurrence(s) "
+                               f"supplementaire(s) fusionnee(s){details}"))
         if detail:
             _mc(pdf, 5, _latin1(f"Detail : {detail}"))
         _mc(pdf, 5, _latin1(f"CVSS : {finding_cvss_text(f)}"))

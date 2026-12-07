@@ -690,9 +690,15 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
             lines.append(f"- Preuve : {evidence}")
         if detail:
             lines.append(f"- Détail : {detail}")
-        if f.merged_from:
-            lines.append(f"- Constat croisé : {len(f.merged_from)} autre(s) module(s) "
-                         f"({', '.join(f'`{m}`' for m in f.merged_from)})")
+        if f.merged_count:
+            # On distingue le nombre d'occurrences fusionnées des modules tiers :
+            # deux ports SMB du même module sont deux observations, pas un
+            # « constat croisé entre modules ».
+            details = f" ({', '.join(f'`{m}`' for m in f.merged_from)})" if f.merged_from else ""
+            lines.append(
+                f"- Constat croisé : {f.merged_count} occurrence(s) supplémentaire(s)"
+                f" fusionnée(s){details}"
+            )
         lines.append(f"- Confiance : **{CONF_LABEL.get(f.confidence, f.confidence)}**")
         lines.append(f"- CVSS : {finding_cvss_text(f)}")
         if f.attack_refs:
@@ -817,7 +823,9 @@ def _finding_json(finding: Finding) -> dict:
         "confidence": finding.confidence, "steps": _finding_steps(finding),
         "detail": detail, "evidence": _finding_evidence(finding), "cve": finding.cve,
         "cvss": finding.cvss, "cvss_estimated": finding.cvss is None,
-        "dedup_key": finding.dedup_key, "merged_from": list(finding.merged_from),
+        "dedup_key": finding.dedup_key,
+        "merged_from": list(finding.merged_from),
+        "merged_count": finding.merged_count,
         "attack_refs": finding.attack_refs, "remediation": remediation,
         "source_module": finding.source_module, "timestamp": finding.timestamp,
     }
