@@ -20,6 +20,7 @@ technique **et** exécutif — avec un plan de remédiation Blue Team priorisé.
 
 - [Pourquoi cet outil](#pourquoi-cet-outil)
 - [Architecture](#architecture)
+- [Modules](#modules)
 - [Installation (3 commandes)](#installation-3-commandes)
 - [Lab de démonstration](#lab-de-démonstration)
 - [Utilisation](#utilisation)
@@ -60,7 +61,7 @@ flowchart TD
         R[recon<br/>Nmap · OSINT]
         E[enum<br/>HTTP · WebProbe · SMB · AD · WinRM]
         V[vuln<br/>AiPlanner · NVD · Investigation]
-        X[exploit<br/>SSH · Web · creds par défaut]
+        X[exploit<br/>creds par défaut · injections<br/>SSH · Web]
         P[post<br/>constats non destructifs]
         REP[report<br/>MD · JSON · HTML · PDF]
     end
@@ -68,6 +69,9 @@ flowchart TD
     ENGINE --> R --> E --> V --> X --> P --> REP
 
     V --> BRAIN[core/reasoning.py<br/>hypothèses bayésiennes<br/>chemins d'attaque<br/>plan de vérification]
+    X --> SESS[core/session.py<br/>session réutilisable<br/>après authentification]
+    SESS --> E
+    REP --> DEDUP[core/dedup.py<br/>fusion par cause racine]
     REP --> SCORE[core/scoring.py<br/>risque par cible]
     REP --> REM[core/remediation.py<br/>P1-P4 · CIS/ANSSI]
     REP --> RED[core/redact.py<br/>masquage des secrets]
@@ -77,6 +81,48 @@ flowchart TD
 
 Le `Context` (`core/context.py`) est l'état partagé : chaque phase l'enrichit, et
 les décisions des phases suivantes dépendent de ce qui a réellement été observé.
+Un module ne peut donc pas « supposer » : il lit ce que la phase précédente a
+réellement obtenu (bannière, réponse HTTP, session authentifiée).
+
+---
+
+## Modules
+
+Chaque module est une brique indépendante (`modules/`) enregistrée dans `main.py`.
+La colonne « preuve » indique ce qui doit exister pour qu'un constat soit écrit
+dans le rapport : sans elle, le module ne produit rien plutôt que de deviner.
+
+| Phase | Module | Rôle | Preuve exigée |
+|---|---|---|---|
+| recon | `NmapRecon` | Ports, services, versions ; distingue un service **sondé** d'une simple hypothèse de table de ports | Sortie XML nmap |
+| recon | `OsintRecon` | OSINT passif (dorks, secrets exposés) sans trafic vers la cible | Source publique citée |
+| enum | `HttpEnum` | Pages, technologies, en-têtes de sécurité | Réponse HTTP capturée |
+| enum | `WebProbe` | Preuves web réelles, captures conservées sur disque | Corps + en-têtes |
+| enum | `SmbEnum` | Négociation SMB réelle (SMB1/SMB2), y compris sur ports non standard | Trame de négociation acceptée |
+| enum | `AdEnum`, `WinRmEnum`, `IdentityEnum` | AD/LDAP/Kerberos, WinRM/RDP, surfaces d'identité | Réponse du service |
+| vuln | `AiPlanner` | Hypothèses, chemins d'attaque et plan de vérification déduits de l'observé | Rien d'inventé : tout part d'un fait |
+| vuln | `CveLookup` | Matching CVE réel via l'API NVD (clé en variable d'environnement) | Produit + version observés |
+| vuln | `InvestigationModule` | Confirme ou **réfute** un finding (anti-faux-positif) | Nouvelle requête dédiée |
+| exploit | `DefaultCredsHTTP` | Identifiants par défaut, puis session réutilisable pour tester derrière le login | Authentification réussie |
+| exploit | `WebInjection` | SQLi (erreur, UNION, booléenne à l'aveugle) et XSS réfléchie | Marqueur extrait ou différentiel stable |
+| exploit | `CommandInjection` | RCE prouvée par `echo <marqueur>` + rebond temporel, avec contrôle négatif | Marqueur unique ou délai |
+| exploit | `ExploitSSH` | Vérifie réellement l'accès SSH (plus de critique attribué à une simple bannière) | Authentification ou bannière seule |
+| exploit | `ExploitWeb` | Empreinte des surfaces web connues | Réponse HTTP |
+| post | `PostExploit` | Constats non destructifs, uniquement si la politique d'exploit l'autorise | Politique d'exploit |
+| report | `ReportModule` | Déduplication, scoring, remédiation, 4 formats | — |
+
+Règles appliquées par tous les modules d'exploitation :
+
+1. **Contrôle positif d'abord** — on prouve que l'entrée légitime fonctionne avant
+   d'envoyer la charge, sinon un échec ne distingue pas « non vulnérable » de
+   « requête mal formée ».
+2. **Contrôle négatif ensuite** — une valeur inoffensive doit échouer ; si elle
+   réussit aussi, le test ne mesure rien.
+3. **Anti-réflexion** — un marqueur simplement renvoyé dans la page n'est pas une
+   exécution : `CommandInjection` rejette les réponses qui contiennent la charge
+   elle-même.
+4. **Budget borné** — pages, points d'injection, requêtes et délais sont plafonnés
+   par module et par profil de furtivité.
 
 ---
 
@@ -107,7 +153,18 @@ python main.py --scope scope.lab.yaml --targets 127.0.0.1 --mode audit
 |---|---|---|
 | DVWA | <http://127.0.0.1:8080> | Injections, XSS, upload, faiblesses de session |
 | OWASP Juice Shop | <http://127.0.0.1:3000> | Application moderne (API, JWT, logique métier) |
-| Metasploitable *(profil optionnel)* | ports 2121/2222/8022… | SSH, FTP, SMB, bases de données |
+| Metasploitable *(profil optionnel)* | 2121 FTP · 2222 SSH · 8022 HTTP · 3307 MySQL · 5433 PostgreSQL · 8181 Tomcat · 4445/4139 SMB | SSH, FTP, SMB, bases de données, Tomcat |
+
+SMB est publié sur **4445** et **4139** côté hôte : sous Windows, `445` et `139`
+sont déjà occupés par le système. C'est justement le cas que le module `SmbEnum`
+gère par **négociation de protocole** plutôt que par numéro de port : il envoie
+une vraie trame `NEGOTIATE` SMB1 et reconnaît le serveur à sa réponse.
+
+```bash
+docker compose --profile metasploitable up -d
+python main.py --scope scope.lab.yaml --targets 127.0.0.1 --mode validate \
+               --allow-exploit --report-dir out
+```
 
 `scope.lab.yaml` n'autorise que la boucle locale et les ports publiés : le lab
 n'est jamais joignable depuis le réseau local ou Internet.
@@ -212,12 +269,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 181 tests, aucun accès réseau
+python -m pytest -q                     # 360 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **181 tests** passent en moins de 3 secondes ; Nmap et le NVD sont mockés.
+- **360 tests** passent en moins de 10 secondes ; Nmap et le NVD sont mockés.
 - **Couverture du cœur (`core/`) : ~92 %** ; la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.
@@ -267,6 +324,10 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Rapport Markdown / JSON / HTML / PDF + résumé exécutif
 - [x] Masquage des secrets dans les livrables
 - [x] CI GitHub Actions + ruff + couverture ≥ 80 %
+- [x] Dédoublonnage des findings par cause racine (fusion + provenance)
+- [x] Injections prouvées : SQLi (erreur/UNION/aveugle), XSS réfléchie, RCE
+- [x] Session réutilisée après authentification pour tester derrière le login
+- [x] Détection SMB par négociation de protocole (ports non standard)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [ ] Connecteur Nessus/OpenVAS (import de résultats)
 - [ ] Exécution parallèle bornée multi-cibles
