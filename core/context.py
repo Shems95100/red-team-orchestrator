@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from core.session import WebSession, session_key
+
 # Logger du framework. Sans configuration (usage en bibliothèque / tests), les
 # messages INFO restent silencieux ; main.py le configure pour la CLI.
 _log = logging.getLogger("rto")
@@ -100,6 +102,10 @@ class Context:
     remediation: Any = None
     #: Rapport d'investigation (compatibilité historique).
     investigation: Any = None
+    #: Sessions web authentifiées obtenues pendant la mission, indexées par
+    #: ``hôte:port`` (voir :class:`core.session.WebSession`). Les modules web y
+    #: accèdent pour tester l'application *derrière* la page de connexion.
+    sessions: dict[str, WebSession] = field(default_factory=dict)
 
     def add_host(self, address: str, **kw) -> Host:
         host = self.hosts.get(address)
@@ -113,6 +119,14 @@ class Context:
         # de tracer, puis de fusionner, les doublons entre modules.
         self.findings.append(finding)
         self.log(finding.source_module, f"[{finding.severity.upper()}] {finding.title} sur {finding.host}")
+
+    def remember_session(self, session: WebSession) -> None:
+        """Mémorise une session authentifiée pour les modules suivants."""
+        self.sessions[session_key(session.host, session.port)] = session
+
+    def session_for(self, host: str, port: int) -> WebSession | None:
+        """Retourne la session connue pour ce service, si elle existe."""
+        return self.sessions.get(session_key(host, port))
 
     def log(self, module: str, message: str) -> None:
         entry = {

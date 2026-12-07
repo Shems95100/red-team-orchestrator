@@ -60,6 +60,19 @@ class TestExplicitKey:
         assert dedupe(ctx) == 1
         assert len(ctx.findings) == 1
 
+    def test_same_module_on_two_endpoints_is_not_merged(self):
+        """Deux pages injectables = deux constats, malgré des titres presque identiques."""
+        ctx = _ctx(
+            Finding(host=HOST, title="Injection SQL confirmée (UNION) — paramètre « id »",
+                    severity="medium", source_module="web-injection",
+                    dedup_key="sqli:/vulnerabilities/sqli/:id"),
+            Finding(host=HOST, title="Injection SQL confirmée (aveugle) — paramètre « id »",
+                    severity="medium", source_module="web-injection",
+                    dedup_key="sqli:/vulnerabilities/sqli_blind/:id"),
+        )
+        assert dedupe(ctx) == 0
+        assert len(ctx.findings) == 2
+
     def test_same_key_other_host_is_not_merged(self):
         """Deux serveurs mal configurés = deux corrections, jamais une seule ligne."""
         ctx = _ctx(

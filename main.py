@@ -45,6 +45,7 @@ from modules.post_exploit import PostExploit
 from modules.privilege_path import PrivilegePath
 from modules.recon_nmap import NmapRecon
 from modules.report_module import ReportModule
+from modules.web_injection import WebInjection
 from modules.web_probe import WebProbe
 
 
@@ -187,6 +188,7 @@ def build_modules(
         CveLookup(api_key=nvd_key, settings=settings),  # phase vuln (NVD à jour)
         InvestigationModule(),                 # phase vuln : confirme les findings (anti-faux-positif)
         DefaultCredsHTTP(stealth=stealth),     # phase exploit (exemple / template)
+        WebInjection(stealth=stealth),         # phase exploit (SQLi/XSS prouvées)
         ExploitSSH(stealth=stealth),           # phase exploit (SSH)
         ExploitWeb(stealth=stealth),           # phase exploit (web)
         PostExploit(

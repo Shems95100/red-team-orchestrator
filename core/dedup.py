@@ -115,6 +115,12 @@ def _same_cause(left: Finding, right: Finding) -> bool:
     if left.host != right.host:
         return False
     key_a, key_b = (left.dedup_key or "").strip(), (right.dedup_key or "").strip()
+    # Un même module peut signaler la même faiblesse sur deux points d'entrée
+    # différents (deux pages injectables) : ce sont deux constats distincts, pas
+    # un doublon. Deux clés explicites différentes suffisent à les séparer ; la
+    # fusion entre modules reste possible (constat croisé).
+    if left.source_module == right.source_module and key_a and key_b and key_a != key_b:
+        return False
     if key_a and key_b and key_a == key_b:
         return True
     if left.cve and left.cve == right.cve:

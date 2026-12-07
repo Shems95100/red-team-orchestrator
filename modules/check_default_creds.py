@@ -48,6 +48,7 @@ from core.exploit_policy import ExploitPolicy
 from core.net import HttpResponse, NetworkError, scoped_request
 from core.redact import mask_secret, redact_text
 from core.scope import Scope, guard
+from core.session import WebSession, mask_identity
 from core.stealth import StealthProfile, get_profile
 from modules.base import Module
 
@@ -265,7 +266,7 @@ class DefaultCredsHTTP(Module):
 
         for user, password in self.pairs:
             self.stealth.sleep()
-            status, length = self._status(scope, target, (user, password))
+            status, length, _ = self._probe(scope, target, (user, password))
             if status != 200:
                 continue
             self._report(
@@ -274,6 +275,11 @@ class DefaultCredsHTTP(Module):
                     f"GET {target} -> 401 sans identifiants, 200 avec {mask_secret(user)}:*** "
                     f"({length} octet(s) reçus) | contrôle négatif : 401 confirmé"
                 ),
+            )
+            token = base64.b64encode(f"{user}:{password}".encode()).decode()
+            self._remember_session(
+                ctx, service, target, user, technique="HTTP Basic",
+                authorization=f"Basic {token}",
             )
             return
 
@@ -342,6 +348,12 @@ class DefaultCredsHTTP(Module):
                 f"| destination distincte : {destination or 'corps authentifié'}"
             )
             self._report(ctx, service, form_i.action, user, technique="formulaire de connexion", evidence=evidence)
+            # La session est conservée pour les modules suivants : sans elle, les
+            # tests d'injection retomberaient sur la page de connexion.
+            self._remember_session(
+                ctx, service, form_i.action, user, technique="formulaire de connexion",
+                cookies={**cookies_i, **_cookies_from(response)},
+            )
             return True
         return True
 
@@ -429,6 +441,30 @@ class DefaultCredsHTTP(Module):
         return f"HTTP {response.status}{suffix} ({len(response.body)} octet(s))"
 
     # ------------------------------------------------------------------ #
+    def _remember_session(
+        self,
+        ctx: Context,
+        service,
+        origin: str,
+        user: str,
+        *,
+        technique: str,
+        cookies: dict[str, str] | None = None,
+        authorization: str = "",
+    ) -> None:
+        """Enregistre la session obtenue (identifiant masqué, jamais le secret)."""
+        session = WebSession(
+            host=service.host,
+            port=service.port,
+            origin=origin,
+            cookies=dict(cookies or {}),
+            username=mask_identity(user),
+            technique=technique,
+            authorization=authorization,
+        )
+        ctx.remember_session(session)
+        ctx.log(self.name, f"Session réutilisable enregistrée : {session.describe()}")
+
     def _report(
         self,
         ctx: Context,
