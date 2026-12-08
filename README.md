@@ -297,12 +297,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 410 tests, aucun accès réseau
+python -m pytest -q                     # 417 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **410 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **417 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 92 % sur `core/`, 84 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -329,6 +329,18 @@ un durcissement et ne déclenche **aucune** limite ; une absence de réponse ne
 prouve rien et en déclenche une. Les limites d'un même hôte sont agrégées en une
 seule ligne (les ports concernés y sont nommés), pour ne pas donner l'impression
 d'un incident multiple.
+
+Trois modules déclarent aujourd'hui leurs angles morts :
+
+| Situation | Ce que le rapport dit |
+|---|---|
+| `nmap` absent | aucune découverte de ports ; les phases suivantes n'ont aucune surface |
+| `smb-enum-users` muet ou en échec | la liste des comptes n'est pas obtenue (et non « aucun compte ») |
+| NVD joignable mais clé refusée (403) | versions non confrontées aux CVE connues |
+| NVD en échec répété (coupe-circuit) | matching interrompu, services restants non vérifiés |
+
+Le pendant compte autant : une réponse explicite ne déclenche rien. Un `404` du
+NVD (« aucune CVE pour ce produit ») est une information, pas un angle mort.
 
 ### Docker Desktop : le proxy de port publié bloque l'énumération de comptes SMB
 

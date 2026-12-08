@@ -90,6 +90,15 @@ class NmapRecon(Module):
     def run(self, ctx: Context, scope: Scope) -> None:
         if not shutil.which("nmap"):
             ctx.log(self.name, "nmap introuvable. Installe-le : sudo apt install nmap")
+            # Sans cartographie, toutes les phases suivantes sont aveugles : le
+            # rapport doit le dire, sinon son absence de constats se lirait comme
+            # une cible saine.
+            ctx.add_limitation(
+                self.name,
+                "nmap introuvable : aucune découverte de ports ni de services n'a pu "
+                "être menée, donc aucune surface n'a été analysée par les phases "
+                "suivantes.",
+            )
             return
 
         port_scope = (

@@ -11,11 +11,13 @@ pour un outil de pentest. Ces tests figent les deux exigences :
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 
 import pytest
 
 from core.context import Context
+from core.scope import Scope
 from modules.recon_nmap import NmapRecon
 
 #: Sortie réelle de nmap 7.x (tronquée), avec sa DOCTYPE légitime.
@@ -95,3 +97,25 @@ def test_malformed_xml_does_not_raise(tmp_path: Path) -> None:
     ctx, log = _scan(tmp_path, "<nmaprun><host>")
 
     assert "illisible" in log
+
+
+def test_missing_nmap_is_declared_as_a_limitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sans nmap, aucune cartographie : le rapport doit le dire au lieu de se taire.
+
+    Un rapport sans constat se lit comme « cible saine ». Sur un poste où nmap
+    manque, c'est faux : aucune surface n'a été examinée, ni ici ni dans les
+    phases suivantes, qui n'ont rien à analyser. La limite rend la différence
+    explicite pour le lecteur du rapport.
+    """
+    monkeypatch.setattr("modules.recon_nmap.shutil.which", lambda name: None)
+
+    ctx = Context()
+    ctx.add_host("10.10.10.10")
+    NmapRecon().run(ctx, Scope(networks=[ipaddress.ip_network("10.10.10.0/24")]))
+
+    assert len(ctx.limitations) == 1
+    assert "nmap introuvable" in ctx.limitations[0]
+    assert "aucune surface n'a été analysée" in ctx.limitations[0]
+    assert ctx.all_services() == [], "un nmap absent ne doit produire aucun service inventé"

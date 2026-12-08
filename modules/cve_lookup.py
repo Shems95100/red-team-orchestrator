@@ -74,8 +74,11 @@ class CveLookup(Module):
         return any(s.product and s.version for s in ctx.all_services())
 
     def run(self, ctx: Context, scope: Scope) -> None:
+        # On constitue d'abord la liste : en cas de coupe-circuit, il faut pouvoir
+        # dire combien de services restent non vérifiés, au lieu d'interrompre en
+        # silence. Un service muet se lirait sinon comme « aucune CVE connue ».
         seen: set[str] = set()
-        first = True
+        targets: list[Service] = []
         for svc in ctx.all_services():
             if not (svc.product and svc.version):
                 continue
@@ -83,12 +86,19 @@ class CveLookup(Module):
             if key in seen:
                 continue
             seen.add(key)
+            targets.append(svc)
+
+        for index, svc in enumerate(targets):
             if self._disabled:
-                ctx.log(self.name, "NVD indisponible : requêtes restantes ignorées (disjoncteur ouvert).")
+                remaining = len(targets) - index
+                ctx.log(
+                    self.name,
+                    f"NVD indisponible : {remaining} service(s) versionné(s) restent "
+                    "non confrontés aux CVE (disjoncteur ouvert).",
+                )
                 break
-            if not first:
+            if index:
                 self._respect_quota()
-            first = False
             self._lookup(ctx, svc)
 
     # ------------------------------------------------------------------ #
@@ -159,6 +169,12 @@ class CveLookup(Module):
                 if exc.code == 403:
                     ctx.log(self.name, "NVD a refusé la requête (403) : clé API absente ou invalide.")
                     self._disabled = True
+                    ctx.add_limitation(
+                        self.name,
+                        "Matching CVE impossible : le NVD a refusé la clé API (HTTP 403). "
+                        "Les versions détectées n'ont donc pas été confrontées aux CVE "
+                        "connues ; l'absence de CVE dans ce rapport ne prouve rien.",
+                    )
                     return None
                 if exc.code == 404:
                     ctx.log(self.name, f"Aucune CVE trouvée pour '{query}' (404).")
@@ -183,9 +199,15 @@ class CveLookup(Module):
 
     def _count_failure(self, ctx: Context) -> None:
         self._failures += 1
-        if self._failures >= MAX_CONSECUTIVE_FAILURES:
+        if self._failures >= MAX_CONSECUTIVE_FAILURES and not self._disabled:
             self._disabled = True
             ctx.log(self.name, "Trop d'échecs NVD consécutifs : matching CVE interrompu pour cette mission.")
+            ctx.add_limitation(
+                self.name,
+                "Matching CVE interrompu après plusieurs échecs NVD consécutifs : les "
+                "versions restantes n'ont pas été confrontées aux CVE connues. Une "
+                "absence de CVE ici ne vaut pas absence de faille connue.",
+            )
 
 
 def _extract_cvss(cve: dict) -> float:
