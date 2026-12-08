@@ -297,12 +297,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 400 tests, aucun accès réseau
+python -m pytest -q                     # 410 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **400 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **410 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 92 % sur `core/`, 84 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -314,6 +314,21 @@ python -m ruff check .
 
 Un outil de pentest qui cache ses angles morts produit de faux négatifs. Cette
 section documente ce que celui-ci **ne peut pas** conclure sur le lab fourni.
+
+### Le rapport déclare ses propres angles morts
+
+Une collecte incomplète n'est pas une cible saine. Quand un module n'a pas pu
+mener un test à son terme (outil absent, script muet, protocole rompu par un
+proxy), il le **déclare** via `ctx.add_limitation()` plutôt que de rester silencieux.
+Le rapport publie ces déclarations dans une section **« Limites de la collecte »**,
+placée avant les chemins d'attaque, dans les quatre formats (Markdown, HTML, PDF)
+et sous la clé `collection_limitations` en JSON.
+
+La distinction est stricte : un refus d'accès (`NT_STATUS_ACCESS_DENIED`) prouve
+un durcissement et ne déclenche **aucune** limite ; une absence de réponse ne
+prouve rien et en déclenche une. Les limites d'un même hôte sont agrégées en une
+seule ligne (les ports concernés y sont nommés), pour ne pas donner l'impression
+d'un incident multiple.
 
 ### Docker Desktop : le proxy de port publié bloque l'énumération de comptes SMB
 
@@ -434,6 +449,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Scripts nmap SMB sur port non standard (`smbport`), droits anonymes par partage
 - [x] Healthcheck Docker fiable (test applicatif réel, sans binaire absent)
 - [x] Limites connues documentées et mesurées (proxy Docker Desktop, rpcclient)
+- [x] Angles morts de collecte déclarés par le rapport (section « Limites de la collecte »)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [ ] Connecteur Nessus/OpenVAS (import de résultats)
 - [ ] Exécution parallèle bornée multi-cibles

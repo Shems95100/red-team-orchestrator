@@ -258,6 +258,142 @@ class TestFindings:
         assert not [f for f in context.findings if f.dedup_key == "smb-os-disclosure"]
 
 
+class TestCollectionLimitations:
+    """Un échec de collecte doit être **déclaré**, jamais tu ni transformé en constat.
+
+    Le rapport lit ``ctx.limitations`` : sans ces entrées, une énumération muette
+    se lirait comme une cible saine — exactement le faux négatif que l'outil doit
+    éviter.
+    """
+
+    @staticmethod
+    def _report(xml: str, port: int = 4445) -> Context:
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._report_nmap_scripts(
+            context, HOST, port, SmbEnum.parse_nmap_scripts(xml)
+        )
+        return context
+
+    def test_empty_script_pass_on_loopback_names_the_docker_proxy(self, monkeypatch):
+        empty = '<?xml version="1.0"?><nmaprun scanner="nmap"><host><status state="up"/></host></nmaprun>'
+        monkeypatch.setattr(
+            enum_smb.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, empty, ""),
+        )
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
+
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, "127.0.0.1", [4445])
+
+        assert len(context.limitations) == 1
+        assert "127.0.0.1:4445" in context.limitations[0]
+        assert "Docker Desktop" in context.limitations[0], (
+            "sur une adresse locale, la cause probable doit être nommée"
+        )
+
+    def test_empty_script_pass_on_remote_host_does_not_blame_docker(self, monkeypatch):
+        empty = '<?xml version="1.0"?><nmaprun scanner="nmap"><host/></nmaprun>'
+        monkeypatch.setattr(
+            enum_smb.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, empty, ""),
+        )
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
+
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, "10.10.10.10", [445])
+
+        assert len(context.limitations) == 1
+        assert "Docker Desktop" not in context.limitations[0]
+
+    def test_failed_user_enumeration_is_declared(self):
+        context = self._report(ERROR_XML)
+        assert any("smb-enum-users a échoué" in item for item in context.limitations)
+
+    def test_absent_user_script_is_declared_as_a_limitation(self, monkeypatch):
+        """Cas réel du lab : les partages sortent, mais smb-enum-users est absent.
+
+        nmap n'émet alors aucun élément ``<script id="smb-enum-users">`` : sans
+        déclaration, le rapport laisserait croire que la liste des comptes a été
+        obtenue et s'est révélée vide.
+        """
+        xml = (
+            '<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun scanner="nmap">'
+            '<host><status state="up"/><hostscript>'
+            '<script id="smb-enum-shares" output="account_used: &lt;blank&gt;">'
+            '<table key="\\\\127.0.0.1\\tmp"><elem key="Type">STYPE_DISKTREE</elem>'
+            '<elem key="Anonymous access">READ/WRITE</elem></table></script>'
+            '</hostscript></host></nmaprun>'
+        )
+        monkeypatch.setattr(
+            enum_smb.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, xml, ""),
+        )
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
+
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, "127.0.0.1", [4445])
+
+        assert any("smb-enum-users" in item and "aucun résultat" in item
+                   for item in context.limitations), context.limitations
+        # Et le constat d'écriture anonyme reste bien produit, lui.
+        assert any(f.dedup_key == "smb-anon-write" for f in context.findings)
+
+    def test_access_denied_is_not_declared_as_a_limitation(self, monkeypatch):
+        """Un refus d'accès est un bon signe : ce n'est pas un angle mort."""
+        denied = (
+            '<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun scanner="nmap">'
+            '<host><status state="up"/><hostscript>'
+            '<script id="smb-enum-users" output="NT_STATUS_ACCESS_DENIED"/>'
+            '</hostscript></host></nmaprun>'
+        )
+        monkeypatch.setattr(
+            enum_smb.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, denied, ""),
+        )
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
+
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, "127.0.0.1", [4445])
+        assert context.limitations == [], context.limitations
+
+    def test_two_ports_without_users_produce_a_single_limitation(self, monkeypatch):
+        """Deux ports muets ne doivent pas produire deux avertissements jumeaux.
+
+        Le lab expose SMB sur 4139 et 4445 : sans agrégation, le rapport affiche
+        deux lignes quasi identiques, ce qui donne l'impression d'un incident
+        multiple alors qu'il s'agit d'une seule limite de collecte. Le message
+        doit nommer les deux ports, pour rester traçable.
+        """
+        shares_only = (
+            '<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun scanner="nmap">'
+            '<host><status state="up"/><hostscript>'
+            '<script id="smb-enum-shares" output="account_used: &lt;blank&gt;">'
+            '<table key="\\\\127.0.0.1\\tmp"><elem key="Type">STYPE_DISKTREE</elem>'
+            '<elem key="Anonymous access">READ/WRITE</elem></table></script>'
+            '</hostscript></host></nmaprun>'
+        )
+        monkeypatch.setattr(
+            enum_smb.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, shares_only, ""),
+        )
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
+
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(
+            context, "127.0.0.1", [4139, 4445]
+        )
+
+        assert len(context.limitations) == 1, context.limitations
+        assert "4139" in context.limitations[0]
+        assert "4445" in context.limitations[0]
+
+    def test_missing_nmap_is_declared_as_a_limitation(self, monkeypatch):
+        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: None)
+        context = ctx()
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, HOST, [445])
+        assert any("nmap introuvable" in item for item in context.limitations)
+
+
 class TestIntegration:
     def test_run_calls_nmap_scripts_even_on_a_high_port(self, monkeypatch):
         """Régression : le module sautait les scripts si le port n'était pas 445/139."""

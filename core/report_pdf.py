@@ -231,6 +231,19 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             _mc(pdf, 5, _latin1(f"  Verification: {row['verification']}  |  Referentiels: {controls}"))
         pdf.ln(1)
 
+    # Limites de la collecte : ce qui n'a pas pu etre teste, dit explicitement.
+    limitations = list(getattr(ctx, "limitations", []) or [])
+    if limitations:
+        _h2(pdf, "Limites de la collecte")
+        pdf.set_font("Helvetica", "", 9)
+        _mc(pdf, 5, _latin1(
+            "Ces verifications n'ont pas pu etre menees a leur terme : une absence de "
+            "resultat ne prouve pas l'absence de vulnerabilite."
+        ))
+        for item in limitations:
+            _mc(pdf, 5, _latin1(f"- {item}"))
+        pdf.ln(1)
+
     pdf.output(str(out))
     return out
 

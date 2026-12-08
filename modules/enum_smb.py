@@ -43,6 +43,11 @@ from modules.base import Module
 #: Ports canoniques de SMB / NetBIOS.
 SMB_PORTS = (445, 139)
 
+#: Adresses qui désignent la machine locale. Sous Docker Desktop, elles sont
+#: relayées par un proxy en espace utilisateur — utile à savoir pour expliquer
+#: une collecte incomplète.
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
 #: Noms de service qui désignent SMB dans une sortie nmap.
 SMB_NAME_HINTS = ("microsoft-ds", "netbios-ssn", "smb", "netbios")
 
@@ -334,11 +339,29 @@ class SmbEnum(Module):
         """
         if not shutil.which("nmap"):
             ctx.log(self.name, "nmap introuvable, scripts SMB ignorés.")
+            ctx.add_limitation(
+                self.name,
+                "nmap introuvable : les scripts SMB (partages, comptes, OS) n'ont pas "
+                "pu être exécutés, la surface SMB reste partiellement inconnue.",
+            )
             return
+        missing_users: list[int] = []
         for port in ports[:MAX_SCRIPT_PORTS]:
-            self._nmap_smb_port(ctx, host, port)
+            had_scripts, had_users = self._nmap_smb_port(ctx, host, port)
+            if had_scripts and not had_users:
+                missing_users.append(port)
+        if missing_users:
+            # Une seule limite par hôte : deux lignes quasi identiques (une par
+            # port) donneraient l'impression d'un incident multiple.
+            self._declare_unreached_users(ctx, host, missing_users)
 
-    def _nmap_smb_port(self, ctx: Context, host: str, port: int) -> None:
+    def _nmap_smb_port(self, ctx: Context, host: str, port: int) -> tuple[bool, bool]:
+        """Une passe de scripts sur un port.
+
+        Retourne ``(des_scripts_ont_repondu, smb_enum_users_a_repondu)`` : c'est
+        ce qui permet de distinguer « aucun script » (limite déjà déclarée) de
+        « les partages ont répondu mais pas les comptes » (limite à déclarer).
+        """
         cmd = [
             "nmap", "-p", str(port), f"--script={SMB_SCRIPTS}",
             f"--script-args=smbport={port}",
@@ -355,9 +378,54 @@ class SmbEnum(Module):
             return
         scripts = self.parse_nmap_scripts(res.stdout or "")
         if not scripts:
-            ctx.log(self.name, f"Scripts nmap SMB : aucun résultat sur {host}:{port}.")
-            return
+            self._declare_missing_scripts(ctx, host, port)
+            return False, False
         self._report_nmap_scripts(ctx, host, port, scripts)
+        return True, "smb-enum-users" in scripts
+
+    def _declare_unreached_users(self, ctx: Context, host: str, ports: list[int]) -> None:
+        """Déclare la liste des comptes SMB comme **non obtenue**.
+
+        Distinction essentielle : un script qui répond ``NT_STATUS_ACCESS_DENIED``
+        prouve un durcissement, on ne déclare rien. Un script qui ne produit
+        aucune sortie ne prouve rien du tout — sans cette limite, le rapport
+        laisserait croire que l'énumération des comptes a été menée et s'est
+        révélée vide.
+        """
+        where = ", ".join(str(port) for port in ports)
+        message = (
+            f"Comptes SMB non énumérés sur {host} (port(s) {where}) : le script "
+            "smb-enum-users n'a rendu aucun résultat. L'absence de comptes n'est "
+            "donc pas démontrée, seulement l'absence de réponse."
+        )
+        if host in LOOPBACK_HOSTS:
+            message += (
+                " Cause probable : port publié par Docker Desktop, dont le proxy "
+                "rompt l'énumération MSRPC (constaté sur le lab)."
+            )
+        ctx.add_limitation(self.name, message)
+
+    def _declare_missing_scripts(self, ctx: Context, host: str, port: int) -> None:
+        """Déclare honnêtement une passe de scripts SMB qui n'a rien rendu.
+
+        Un script muet n'est pas un serveur durci : sans cette déclaration, le
+        rapport laisserait croire que l'énumération SMB a été vérifiée. Sur un
+        port publié par Docker Desktop, le proxy en espace utilisateur rompt les
+        transactions MSRPC ; le message le dit, pour que le lecteur relance la
+        collecte au bon endroit au lieu de conclure à une absence d'exposition.
+        """
+        message = (
+            f"Scripts nmap SMB sans résultat sur {host}:{port} : ni partages ni "
+            "comptes n'ont pu être énumérés par ce chemin."
+        )
+        if host in LOOPBACK_HOSTS:
+            message += (
+                " Port vraisemblablement publié par Docker Desktop, dont le proxy "
+                "rompt l'énumération MSRPC : relancer la mission depuis le réseau "
+                "Docker du lab (ou sur un hôte où le 445 est natif) pour obtenir les "
+                "comptes."
+            )
+        ctx.add_limitation(self.name, message)
 
     @staticmethod
     def parse_nmap_scripts(xml_text: str) -> dict[str, ET.Element]:
@@ -542,6 +610,14 @@ class SmbEnum(Module):
                         "Constater la liste des comptes",
                     ],
                 ))
+            elif re.search(r"error|fault", users_script.get("output") or "", re.IGNORECASE):
+                # Un refus d'accès serait un bon signe ; un échec technique, non.
+                ctx.add_limitation(
+                    self.name,
+                    f"Liste des comptes SMB non obtenue sur {host}:{port} : le script "
+                    "smb-enum-users a échoué (SAMR/LSA). L'échec est technique, donc "
+                    "l'énumération reste à mener — ce n'est pas un durcissement prouvé.",
+                )
 
         os_script = scripts.get("smb-os-discovery")
         if os_script is not None:
@@ -615,7 +691,7 @@ class SmbEnum(Module):
         if mode == "docker":
             # Depuis un conteneur, 127.0.0.1 désigne le conteneur lui-même : il
             # faut passer par le nom spécial qui pointe vers l'hôte Docker.
-            target = "host.docker.internal" if host in ("127.0.0.1", "localhost", "::1") else host
+            target = "host.docker.internal" if host in LOOPBACK_HOSTS else host
             prefix = [
                 "docker", "run", "--rm",
                 "--add-host=host.docker.internal:host-gateway",

@@ -572,6 +572,18 @@ def _evidence_annex(ctx: Context) -> list[str]:
         "Un constat « à vérifier » est un indice, pas une vulnérabilité : il ne doit "
         "pas être présenté comme tel en comité de direction."
     )
+    if ctx.limitations:
+        lines.append("")
+        lines.append("### Limites de la collecte")
+        lines.append("")
+        lines.append(
+            "Ces vérifications n'ont pas pu être menées à leur terme. Une absence de "
+            "résultat ici ne prouve **pas** l'absence de vulnérabilité : elle documente "
+            "un angle mort de la mission, pas un durcissement réussi."
+        )
+        lines.append("")
+        for item in ctx.limitations:
+            lines.append(f"- {item}")
     lines.append("")
     return lines
 
@@ -809,6 +821,7 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
         "remediation": plan.as_dict() if isinstance(plan, RemediationPlan) else None,
         "reasoning": reasoning.as_dict() if isinstance(reasoning, ReasoningResult) else None,
         "attack_paths": path_rows(ctx),
+        "collection_limitations": list(ctx.limitations),
         "timeline": ctx.timeline,
         "investigation": getattr(ctx, "investigation", None),
     }

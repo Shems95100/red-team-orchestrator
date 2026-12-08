@@ -108,6 +108,46 @@ def test_authorization_details_are_explicit_when_scope_is_not_provided():
     assert any("autorisation légale non vérifiée par l'outil" in line.lower() for line in details)
 
 
+def test_collection_limitations_reach_every_format(tmp_path):
+    """Un angle mort doit apparaître dans les quatre livrables, pas seulement à l'écran.
+
+    Sans cela, le Markdown et le PDF pourraient affirmer une couverture que la
+    mission n'a pas eue — c'est exactement le faux négatif à éviter.
+    """
+    ctx = _ctx_with_findings()
+    message = "Scripts nmap SMB sans résultat sur 127.0.0.1:4445."
+    ctx.add_limitation("smb-enum", message)
+
+    markdown = reporting.generate(ctx, tmp_path / "r.md").read_text(encoding="utf-8")
+    assert "### Limites de la collecte" in markdown
+    assert message in markdown
+
+    html_text = generate_html(ctx, tmp_path / "r.html").read_text(encoding="utf-8")
+    assert "Limites de la collecte" in html_text
+    assert "127.0.0.1:4445" in html_text
+
+    data = json.loads(reporting.generate_json(ctx, tmp_path / "r.json").read_text(encoding="utf-8"))
+    assert data["collection_limitations"] == [message]
+
+    pdf_path = generate_pdf(ctx, tmp_path / "r.pdf")
+    if pdf_path is not None:  # fpdf2 absent → repli sur le HTML côté appelant
+        assert pdf_path.exists() and pdf_path.stat().st_size > 0
+
+
+def test_report_without_limitations_has_no_empty_section(tmp_path):
+    ctx = _ctx_with_findings()
+    markdown = reporting.generate(ctx, tmp_path / "r.md").read_text(encoding="utf-8")
+    assert "Limites de la collecte" not in markdown
+
+
+def test_duplicate_limitation_is_recorded_once():
+    """Deux ports en échec ne doivent pas dupliquer le même avertissement."""
+    ctx = Context()
+    ctx.add_limitation("smb-enum", "même message")
+    ctx.add_limitation("smb-enum", "même message")
+    assert ctx.limitations == ["même message"]
+
+
 def test_json_export_is_valid(tmp_path):
     ctx = _ctx_with_findings()
     out = reporting.generate_json(ctx, tmp_path / "r.json", stealth_name="ghost")

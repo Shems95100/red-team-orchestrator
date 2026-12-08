@@ -116,6 +116,11 @@ class Context:
     #: ``hôte:port`` (voir :class:`core.session.WebSession`). Les modules web y
     #: accèdent pour tester l'application *derrière* la page de connexion.
     sessions: dict[str, WebSession] = field(default_factory=dict)
+    #: Angles morts de la collecte, déclarés par les modules (outil absent, script
+    #: en échec, chemin réseau qui rompt un protocole…). Ce ne sont **pas** des
+    #: findings : un test qui n'a pas pu être mené n'est pas un test réussi, et
+    #: sans cette liste le rapport laisserait croire que tout a été vérifié.
+    limitations: list[str] = field(default_factory=list)
 
     def add_host(self, address: str, **kw) -> Host:
         host = self.hosts.get(address)
@@ -129,6 +134,19 @@ class Context:
         # de tracer, puis de fusionner, les doublons entre modules.
         self.findings.append(finding)
         self.log(finding.source_module, f"[{finding.severity.upper()}] {finding.title} sur {finding.host}")
+
+    def add_limitation(self, module: str, message: str) -> None:
+        """Déclare un angle mort de la collecte, repris dans le rapport.
+
+        À distinguer d'un finding : un échec de collecte ne démontre aucune
+        vulnérabilité, mais il ne démontre pas non plus que la cible est saine.
+        Le rapport doit dire lequel des deux, sans quoi une absence de résultat
+        se lirait comme une absence de risque.
+        """
+        if message in self.limitations:
+            return
+        self.limitations.append(message)
+        self.log(module, f"[LIMITE] {message}")
 
     def remember_session(self, session: WebSession) -> None:
         """Mémorise une session authentifiée pour les modules suivants."""

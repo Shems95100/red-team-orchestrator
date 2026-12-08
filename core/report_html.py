@@ -95,7 +95,7 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
     if rows:
         h.append(f"<p><b>Score global : {score}/100 — {escape(label)}</b></p>")
         h.append("<table><tr><th>Cible</th><th>Score</th><th>Niveau</th>"
-                 "<th>Potentiel</th><th>Constats</th><th>CVSS max</th></tr>")
+                 "<th>Potentiel</th><th>Constats</th><th>CVSS max (est.)</th></tr>")
         for row in rows:
             mark = "" if row["max_cvss_real"] else " *"
             h.append(
@@ -179,6 +179,17 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
         if remediation:
             h.append(f"<div class='rem'>Remédiation : {escape(remediation)}</div>")
         h.append("</div>")
+
+    # --- Limites de la collecte --------------------------------------------- #
+    # Placées avant les chemins d'attaque : un lecteur doit savoir ce qui n'a pas
+    # été testé avant de lire des déductions bâties sur une surface incomplète.
+    if ctx.limitations:
+        h.append("<h2>Limites de la collecte</h2><div class='summary-box'>")
+        h.append("<p class='muted'>Ces vérifications n'ont pas pu être menées à leur terme. "
+                 "Une absence de résultat ne prouve pas l'absence de vulnérabilité.</p><ul>")
+        for item in ctx.limitations:
+            h.append(f"<li>{escape(item)}</li>")
+        h.append("</ul></div>")
 
     # --- Chemins d'attaque -------------------------------------------------- #
     paths = path_rows(ctx)
