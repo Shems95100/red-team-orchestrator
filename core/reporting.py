@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from core.attack import describe
-from core.context import Context, Finding
+from core.context import Context, Finding, Service
 from core.dedup import dedupe
 from core.reasoning import ReasoningResult, reason
 from core.redact import redact_finding_fields, redact_text
@@ -117,6 +117,47 @@ def _severity_counts(ctx: Context) -> dict[str, int]:
     return counts
 
 
+#: Mention de provenance affichée à côté d'un service de la surface d'attaque.
+#: Un service sondé (`probed`) est un fait : aucune mention, cela n'apprendrait
+#: rien. Seuls l'import et la déduction de table portent une réserve.
+SERVICE_PROVENANCE_TAGS = {
+    "scanner": "importé d'un scanner, présence non revérifiée",
+    "table": "identifié par le seul numéro de port",
+}
+
+
+def service_provenance_label(service: Service) -> str:
+    """Réserve à afficher pour un service, vide quand il a réellement répondu.
+
+    Exportée : les quatre formats partagent cette formulation, pour qu'aucun ne
+    présente un service importé comme un port vérifié.
+    """
+    return SERVICE_PROVENANCE_TAGS.get((service.method or "").lower(), "")
+
+
+def _service_provenance(ctx: Context) -> tuple[int, int, int]:
+    """Combien de services ont été **vus** par l'outil, et comment.
+
+    Un service importé (`method == "scanner"`) vient d'un fichier tiers : personne
+    n'a recontacté le port pendant la mission. Un service en `method == "table"`
+    n'est qu'une déduction du numéro de port. Les présenter comme « joignables »
+    ferait passer une affirmation de tiers pour une mesure — d'où ce découpage.
+
+    Retourne ``(sondés, importés, déduits)`` ; le reste (méthode inconnue) n'est
+    compté dans aucune des trois catégories mais reste dans le total.
+    """
+    probed = imported = inferred = 0
+    for service in ctx.all_services():
+        method = (service.method or "").lower()
+        if method == "probed":
+            probed += 1
+        elif method == "scanner":
+            imported += 1
+        elif method == "table":
+            inferred += 1
+    return probed, imported, inferred
+
+
 def _risk_score(ctx: Context) -> tuple[int, str]:
     """Score de risque global 0-100 + libellé.
 
@@ -155,9 +196,22 @@ def executive_paragraphs(ctx: Context) -> list[str]:
         return ["La mission n'a analysé aucune cible : aucun constat ne peut être produit."]
 
     counts = _severity_counts(ctx)
+    probed, imported, inferred = _service_provenance(ctx)
+    total = len(ctx.all_services())
+    # On ne dit « joignable » que pour ce qui a réellement répondu : un service
+    # importé n'a pas été recontacté pendant la mission.
+    qualifiers: list[str] = []
+    if probed:
+        qualifiers.append(f"{probed} confirmé(s) par une réponse directe")
+    if imported:
+        qualifiers.append(f"{imported} issu(s) d'un import scanner, non recontacté(s)")
+    if inferred:
+        qualifiers.append(f"{inferred} déduit(s) du seul numéro de port")
+    surface = f"Cette mission a analysé {len(ctx.hosts)} cible(s) et recense {total} service(s)"
+    if qualifiers:
+        surface += " (" + ", ".join(qualifiers) + ")"
     paragraphs.append(
-        f"Cette mission a analysé {len(ctx.hosts)} cible(s) et "
-        f"{len(ctx.all_services())} service(s) joignable(s). Elle a produit "
+        surface + ". Elle a produit "
         f"{len(ctx.findings)} constat(s), dont {counts.get('critical', 0)} critique(s) "
         f"et {counts.get('high', 0)} de gravité élevée."
     )
@@ -661,7 +715,19 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     lines.append("## 1. Synthèse")
     lines.append("")
     lines.append(f"- Hôtes analysés : **{len(ctx.hosts)}**")
-    lines.append(f"- Services ouverts : **{len(ctx.all_services())}**")
+    probed, imported, inferred = _service_provenance(ctx)
+    lines.append(f"- Services recensés : **{len(ctx.all_services())}**")
+    if imported:
+        lines.append(
+            f"  - dont **{imported}** issu(s) d'un import scanner : présence "
+            "affirmée par le fichier, non revérifiée par cet outil"
+        )
+    if inferred:
+        lines.append(
+            f"  - dont **{inferred}** déduit(s) du seul numéro de port (aucune réponse lue)"
+        )
+    if probed:
+        lines.append(f"  - dont **{probed}** confirmé(s) par une réponse du service")
     lines.append(f"- Findings : **{len(ctx.findings)}**")
     counts = _severity_counts(ctx)
     for sev in ("critical", "high", "medium", "low", "info"):
@@ -681,7 +747,12 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
             lines.append("- Aucun service ouvert détecté.")
         for svc in host.services:
             desc = " ".join(x for x in (svc.product, svc.version) if x)
-            lines.append(f"- `{svc.port}/{svc.proto}` **{svc.name}** {desc}".rstrip())
+            # Un nom vide produisait « **** » : on n'ouvre le gras que s'il y a
+            # quelque chose à mettre en gras.
+            name = f" **{svc.name}**" if svc.name else ""
+            row = f"- `{svc.port}/{svc.proto}`{name} {desc}".rstrip()
+            tag = service_provenance_label(svc)
+            lines.append(f"{row} — *{tag}*" if tag else row)
         lines.append("")
 
     # 3. Findings triés par criticité
@@ -808,7 +879,10 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
                 "os_guess": h.os_guess,
                 "services": [
                     {"port": s.port, "proto": s.proto, "name": s.name,
-                     "product": s.product, "version": s.version}
+                     "product": s.product, "version": s.version,
+                     # Provenance brute : un consommateur peut décider lui-même
+                     # de la confiance à accorder à ce service.
+                     "method": s.method}
                     for s in h.services
                 ],
             }
@@ -859,4 +933,5 @@ __all__ = [
     "path_rows",
     "remediation_rows",
     "risk_rows",
+    "service_provenance_label",
 ]

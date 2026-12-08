@@ -35,6 +35,7 @@ from core.reporting import (
     path_rows,
     remediation_rows,
     risk_rows,
+    service_provenance_label,
 )
 from core.scope import Scope
 
@@ -142,6 +143,11 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             pdf.cell(0, 5, _latin1(f"  OS suppose : {host.os_guess}"), new_x="LMARGIN", new_y="NEXT")
         for s in host.services:
             line = f"  {s.port}/{s.proto}  {s.name}  {s.product} {s.version}".rstrip()
+            # La reserve de provenance tient sur la meme ligne : un service
+            # importe ne doit pas se lire comme un port verifie.
+            tag = service_provenance_label(s)
+            if tag:
+                line += f"  [{tag}]"
             pdf.cell(0, 5, _latin1(line), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(1)
 

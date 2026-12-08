@@ -277,6 +277,13 @@ reconnu `openvas`, 1 hôte, 3 constats, mention « 3 score(s) CVSS repris du
 scanner », score de mission **34 (FAIBLE)**, et `nmap-recon` bien passé en « sans
 objet ».
 
+Cet essai a aussi montré pourquoi la provenance est affichée : le fichier annonçait
+`443/tcp`, `8443/tcp` et `445/tcp`, alors que `netstat -ano` n'en voyait qu'**un
+seul** en écoute (`445`, PID 4). Un rapport qui aurait titré « 3 services
+joignables » aurait donc énoncé deux faits faux. Il écrit désormais « 3 service(s)
+issu(s) d'un import scanner, non recontacté(s) », et chaque ligne de la surface
+d'attaque porte la mention correspondante.
+
 Quatre garanties sont conservées, parce qu'importer un fichier ne doit pas
 contourner les règles du bot :
 

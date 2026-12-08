@@ -37,6 +37,7 @@ from core.reporting import (
     path_rows,
     remediation_rows,
     risk_rows,
+    service_provenance_label,
 )
 from core.scope import Scope
 
@@ -140,10 +141,19 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
         if host.os_guess:
             h.append(f"<p class='muted'>OS supposé : {escape(host.os_guess)}</p>")
         if host.services:
-            h.append("<table><tr><th>Port</th><th>Service</th><th>Produit</th><th>Version</th></tr>")
+            # Colonne « provenance » : un service importé ne doit pas se lire
+            # comme un port vérifié par la mission.
+            h.append("<table><tr><th>Port</th><th>Service</th><th>Produit</th>"
+                     "<th>Version</th><th>Provenance</th></tr>")
             for s in host.services:
+                # Trois cas distincts : réservé (import/déduction), sondé (le
+                # service a répondu) ou provenance non consignée par le module.
+                tag = service_provenance_label(s)
+                if not tag:
+                    tag = "sondé (réponse réelle)" if s.method == "probed" else "non précisée"
                 h.append(f"<tr><td>{s.port}/{escape(s.proto)}</td><td>{escape(s.name)}</td>"
-                         f"<td>{escape(s.product)}</td><td>{escape(s.version)}</td></tr>")
+                         f"<td>{escape(s.product)}</td><td>{escape(s.version)}</td>"
+                         f"<td>{escape(tag)}</td></tr>")
             h.append("</table>")
         else:
             h.append("<p class='muted'>Aucun service ouvert détecté.</p>")
