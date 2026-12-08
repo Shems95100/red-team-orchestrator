@@ -72,6 +72,11 @@ class Settings:
     max_attack_paths: int = 8
     max_path_depth: int = 4
 
+    # --- Parallélisme (recon) ---------------------------------------------- #
+    #: Nombre d'hôtes scannés simultanément. Mis à 1, la recon redevient
+    #: strictement séquentielle ; le profil ``ghost`` l'impose de toute façon.
+    max_parallel_hosts: int = 4
+
     # --- Journalisation ---------------------------------------------------- #
     log_level: str = "INFO"
     log_file: str = ""
@@ -121,6 +126,7 @@ class Settings:
             "max_plan_actions": "MAX_PLAN_ACTIONS",
             "max_attack_paths": "MAX_ATTACK_PATHS",
             "max_path_depth": "MAX_PATH_DEPTH",
+            "max_parallel_hosts": "MAX_PARALLEL_HOSTS",
             "log_level": "LOG_LEVEL",
             "log_file": "LOG_FILE",
             "user_agent": "USER_AGENT",

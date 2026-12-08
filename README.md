@@ -236,6 +236,7 @@ preuves HTTP capturées dans `reports/evidence/`.
 | `--dry-run` | Vérifie les préconditions sans lancer les PoC. |
 | `--report-dir` | Dossier des exports et des preuves. |
 | `--import-nessus` | Repartir d'un export Nessus v2 au lieu de rescanner. |
+| `RTO_MAX_PARALLEL_HOSTS` | Hôtes scannés simultanément (défaut 4, `1` = séquentiel). |
 
 ### Repartir d'un scan existant (`--import-nessus`)
 
@@ -271,6 +272,27 @@ sur deux ports reste **une** faiblesse.
 Limite assumée : seul le format **Nessus v2** est pris en charge (structure
 vérifiée sur la documentation Tenable, testée sur échantillon conforme).
 OpenVAS n'est pas encore implémenté, et le README ne le prétend pas.
+
+### Parallélisme borné du scan
+
+La reconnaissance scanne plusieurs hôtes **en parallèle**, dans une limite
+configurable (`RTO_MAX_PARALLEL_HOSTS`, défaut 4) :
+
+```bash
+RTO_MAX_PARALLEL_HOSTS=2 python main.py --scope scope.yaml --targets 10.0.0.1 10.0.0.2 10.0.0.3
+```
+
+Trois choix expliquent la forme du code :
+
+| Décision | Raison |
+|---|---|
+| Collecte **pure**, application **mono-thread** | Le contexte (listes, journal) n'est pas conçu pour l'écriture concurrente : les nmap tournent en parallèle, mais un seul fil le remplit. |
+| Résultats appliqués dans l'**ordre des hôtes** | Deux missions identiques produisent le même rapport, quel que soit l'ordre d'arrivée des scans. |
+| Profil `ghost` toujours **séquentiel** | Paralléliser multiplierait la visibilité de la mission, ce qui contredirait la raison d'être du profil. |
+
+Un hôte en échec (timeout, nmap qui plante, XML illisible) est isolé : il coûte
+un hôte, pas la mission, et son échec reste journalisé. Mesuré par les tests :
+quatre hôtes à 0,12 s s'écoulent en ~0,12 s au lieu de ~0,48 s.
 
 ---
 
@@ -341,8 +363,8 @@ python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **439 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
-- **Couverture : 92 % sur `core/`, 84 % sur `core/` + `modules/`** (mesurée, non estimée) ;
+- **455 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **Couverture : 92 % sur `core/`, 86 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.
@@ -504,6 +526,6 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
 - [ ] Connecteur **OpenVAS** (format `get_reports_response`)
-- [ ] Exécution parallèle bornée multi-cibles
+- [x] Exécution parallèle bornée multi-cibles (ordre d'application stable, `ghost` séquentiel)
 - [ ] Tableau de bord web (FastAPI + HTMX)
 - [ ] Signatures de détection (mapping MITRE D3FEND côté Blue Team)
