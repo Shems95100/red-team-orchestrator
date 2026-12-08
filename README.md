@@ -216,6 +216,9 @@ python main.py --scope scope.lab.yaml --targets 127.0.0.1 \
 
 # 4) Mission complète automatisée + rapport HTML/PDF
 python main.py --auto --scope scope.lab.yaml --targets 127.0.0.1 --report reports/mission.md
+
+# 5) Repartir d'un scan existant, sans rescanner
+python main.py --scope scope.yaml --import-nessus audit.nessus --mode audit
 ```
 
 Sorties générées à côté du rapport : `.md`, `.json`, `.html`, `.pdf`, plus les
@@ -232,6 +235,42 @@ preuves HTTP capturées dans `reports/evidence/`.
 | `--exploit-min-severity` | Seuil de gravité minimal avant PoC. |
 | `--dry-run` | Vérifie les préconditions sans lancer les PoC. |
 | `--report-dir` | Dossier des exports et des preuves. |
+| `--import-nessus` | Repartir d'un export Nessus v2 au lieu de rescanner. |
+
+### Repartir d'un scan existant (`--import-nessus`)
+
+Sur un vrai terrain, le scan est souvent déjà fait. Ce mode reprend un export
+Nessus v2 et réinjecte ses **hôtes**, ses **services** et ses **constats** dans
+la même chaîne : raisonnement, scoring, remédiation, rapport en quatre formats.
+
+```bash
+python main.py --scope scope.yaml --import-nessus audit.nessus --mode audit
+```
+
+Aucune cible en argument n'est nécessaire : les hôtes viennent du fichier. Et
+`nmap` n'est **pas** relancé — le module d'import passe en premier, si bien que
+la reconstruction de la cartographie devient sans objet. C'est un gain de temps
+réel sur un périmètre déjà cartographié.
+
+Quatre garanties sont conservées, parce qu'importer un fichier ne doit pas
+contourner les règles du bot :
+
+| Règle | Comportement |
+|---|---|
+| **Périmètre** | Un hôte du fichier hors périmètre est ignoré, et l'ignorance est déclarée dans le rapport. |
+| **Ports autorisés** | Un constat sur un port non autorisé est écarté et déclaré. |
+| **Preuve** | Un constat importé reste `confidence: scanner` : le fichier affirme, le bot n'a pas vérifié. Il ne devient jamais « confirmé » par simple import. |
+| **Bruit** | Les plugins de sévérité 0 (informations de scan) sont comptés, pas rapportés. |
+
+Chaque constat cite sa provenance — fichier, `pluginID`, port, extrait de
+`plugin_output` — et reprend le `cvss3_base_score` du scanner comme une **mesure**,
+pas comme une estimation. La solution proposée par le plugin sert de remédiation
+quand elle existe. Les doublons sont regroupés par cause racine : le même plugin
+sur deux ports reste **une** faiblesse.
+
+Limite assumée : seul le format **Nessus v2** est pris en charge (structure
+vérifiée sur la documentation Tenable, testée sur échantillon conforme).
+OpenVAS n'est pas encore implémenté, et le README ne le prétend pas.
 
 ---
 
@@ -297,12 +336,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 417 tests, aucun accès réseau
+python -m pytest -q                     # 439 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **417 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **439 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 92 % sur `core/`, 84 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -463,7 +502,8 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Limites connues documentées et mesurées (proxy Docker Desktop, rpcclient)
 - [x] Angles morts de collecte déclarés par le rapport (section « Limites de la collecte »)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
-- [ ] Connecteur Nessus/OpenVAS (import de résultats)
+- [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
+- [ ] Connecteur **OpenVAS** (format `get_reports_response`)
 - [ ] Exécution parallèle bornée multi-cibles
 - [ ] Tableau de bord web (FastAPI + HTMX)
 - [ ] Signatures de détection (mapping MITRE D3FEND côté Blue Team)

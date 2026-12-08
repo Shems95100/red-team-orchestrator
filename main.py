@@ -46,6 +46,7 @@ from modules.post_exploit import PostExploit
 from modules.privilege_path import PrivilegePath
 from modules.recon_nmap import NmapRecon
 from modules.report_module import ReportModule
+from modules.scanner_import import ScannerImport
 from modules.web_injection import WebInjection
 from modules.web_probe import WebProbe
 
@@ -144,6 +145,7 @@ def build_modules(
     *,
     settings: Settings | None = None,
     evidence_dir: str | None = None,
+    import_nessus: str | None = None,
 ) -> list[Module]:
     """Catalogue des capacités du bot. Ajoute tes modules ici."""
     settings = settings or Settings()
@@ -167,6 +169,9 @@ def build_modules(
     )
 
     modules: list[Module] = [
+        # Import d'abord : s'il fournit des services, NmapRecon n'a plus rien à
+        # faire (should_run devient faux) et la mission ne rescanne pas.
+        ScannerImport(import_nessus),
         NmapRecon(stealth=stealth),
         OsintRecon(settings=settings),         # phase recon (OSINT passif)
         HttpEnum(stealth=stealth, safe_mode=resolved_mode == "audit"),
@@ -258,6 +263,12 @@ def main() -> None:
                    help="Dossier des preuves et exports (surcharge report_dir de la config)")
     p.add_argument("--nvd-key", default=None, help="Clé API NVD (surcharge la config / RTO_NVD_API_KEY)")
     p.add_argument("--report", default="rapport.md", help="Chemin du rapport de sortie")
+    p.add_argument(
+        "--import-nessus",
+        default=None,
+        metavar="FICHIER.nessus",
+        help="Repartir d'un export Nessus v2 au lieu de rescanner (périmètre appliqué)",
+    )
     p.add_argument("--stealth", default=None, choices=["ghost", "quiet", "normal"],
                    help="Profil de furtivité : ghost (le plus discret, mode fantôme) | quiet | normal (rapide)")
     p.add_argument("--mode", choices=["audit", "validate", "exploit"], default=None,
@@ -308,8 +319,8 @@ def main() -> None:
             for line in Path(args.targets_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.startswith("#")
         ]
-    if not targets:
-        p.error("Aucune cible fournie (--targets ou --targets-file).")
+    if not targets and not args.import_nessus:
+        p.error("Aucune cible fournie (--targets, --targets-file ou --import-nessus).")
 
     scope = Scope.from_file(args.scope)
     log.info(f"[*] Périmètre chargé : {len(scope.hosts)} hôte(s) + {len(scope.networks)} réseau(x) autorisés.")
@@ -353,9 +364,12 @@ def main() -> None:
             allow_web_shutdown=args.allow_web_disable,
             settings=settings,
             evidence_dir=str(Path(settings.report_dir) / "evidence"),
+            import_nessus=args.import_nessus,
         ),
     )
-    engine.run(targets)
+    # Un import peut fournir les hôtes : le moteur ne doit pas s'arrêter sur une
+    # liste de cibles vide quand un rapport scanner est fourni.
+    engine.run(targets, allow_empty_targets=bool(args.import_nessus))
 
 
 if __name__ == "__main__":

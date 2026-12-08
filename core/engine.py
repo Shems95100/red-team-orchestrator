@@ -21,7 +21,13 @@ class Engine:
         self.scope = scope
         self.modules = modules
 
-    def run(self, targets: list[str]) -> Context:
+    def run(self, targets: list[str], *, allow_empty_targets: bool = False) -> Context:
+        """Déroule les phases sur ``targets``.
+
+        ``allow_empty_targets`` sert au mode import : sans cible en argument, les
+        hôtes proviennent d'un rapport de scanner existant. Le moteur doit alors
+        laisser la main au module d'import au lieu de s'arrêter avant les phases.
+        """
         ctx = Context()
 
         # Garde-fou global : on filtre les cibles AVANT de commencer.
@@ -32,8 +38,13 @@ class Engine:
             else:
                 print(f"  [engine] Cible ignorée (hors périmètre) : {t}")
         if not valid:
-            print("  [engine] Aucune cible dans le périmètre. Vérifie scope.yaml.")
-            return ctx
+            if not allow_empty_targets:
+                print("  [engine] Aucune cible dans le périmètre. Vérifie scope.yaml.")
+                return ctx
+            ctx.log(
+                "engine",
+                "Aucune cible en argument : les hôtes proviendront des données importées.",
+            )
 
         for target in valid:
             # Une IP n'a pas de hostname ; un nom d'hôte sert les deux.
