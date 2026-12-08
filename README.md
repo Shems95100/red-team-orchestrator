@@ -237,7 +237,8 @@ preuves HTTP capturées dans `reports/evidence/`.
 | `--require-evidence` | Refuse d'exploiter un constat sans preuve. |
 | `--exploit-min-severity` | Seuil de gravité minimal avant PoC. |
 | `--dry-run` | Vérifie les préconditions sans lancer les PoC. |
-| `--report-dir` | Dossier des exports et des preuves. |
+| `--report-dir` | Dossier des rapports (défaut `reports/`) et des preuves. |
+| `--report chemin.md` | Nom et dossier explicites du rapport ; les formats JSON/HTML/PDF suivent. |
 | `--import-scan` | Repartir d'un export scanner (Nessus v2 ou OpenVAS) au lieu de rescanner. |
 | `RTO_MAX_PARALLEL_HOSTS` | Hôtes scannés simultanément (défaut 4, `1` = séquentiel). |
 
@@ -390,13 +391,13 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 439 tests, aucun accès réseau
+python -m pytest -q                     # 492 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **455 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
-- **Couverture : 92 % sur `core/`, 86 % sur `core/` + `modules/`** (mesurée, non estimée) ;
+- **492 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **Couverture : 93 % sur `core/`, 86 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.

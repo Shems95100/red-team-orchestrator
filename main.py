@@ -241,6 +241,21 @@ BANNER = r"""
 """
 
 
+def resolve_report_path(report: str | None, report_dir: str) -> str:
+    """Où écrire le rapport : `--report` explicite, sinon `<report_dir>/rapport.md`.
+
+    Avant, le défaut « rapport.md » s'appliquait tel quel : une mission lancée avec
+    `--report-dir /tmp/out` écrivait ses quatre formats dans le répertoire courant,
+    donc un chemin de sortie silencieusement ignoré. Le dossier parent est créé au
+    besoin, pour que `--report-dir` fonctionne sur un dossier encore inexistant.
+    """
+    path = report or str(Path(report_dir) / "rapport.md")
+    parent = Path(path).parent
+    if str(parent) not in ("", "."):
+        parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def print_showcase_briefing(args: argparse.Namespace) -> None:
     print("\n[+] Mission briefing")
     print(f"    mode          : {args.mode}")
@@ -281,9 +296,12 @@ def main() -> None:
     p.add_argument("--config", default=None,
                    help="Fichier de configuration YAML (défaut : rto.yaml s'il existe à la racine)")
     p.add_argument("--report-dir", default=None,
-                   help="Dossier des preuves et exports (surcharge report_dir de la config)")
+                   help="Dossier des preuves et des rapports par défaut "
+                        "(surcharge report_dir de la config)")
     p.add_argument("--nvd-key", default=None, help="Clé API NVD (surcharge la config / RTO_NVD_API_KEY)")
-    p.add_argument("--report", default="rapport.md", help="Chemin du rapport de sortie")
+    p.add_argument("--report", default=None,
+                   help="Chemin explicite du rapport Markdown ; les formats JSON/HTML/PDF "
+                        "suivent le même dossier. Défaut : <report_dir>/rapport.md")
     p.add_argument(
         "--import-scan",
         default=None,
@@ -336,6 +354,8 @@ def main() -> None:
         args.stealth = "quiet"
     if args.exploit_min_severity is None:
         args.exploit_min_severity = "low"
+
+    args.report = resolve_report_path(args.report, settings.report_dir)
 
     setup_logging(args.verbose, args.log_file)
     log = logging.getLogger("rto")

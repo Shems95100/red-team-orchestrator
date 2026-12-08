@@ -135,7 +135,7 @@ def service_provenance_label(service: Service) -> str:
     return SERVICE_PROVENANCE_TAGS.get((service.method or "").lower(), "")
 
 
-def _service_provenance(ctx: Context) -> tuple[int, int, int]:
+def _service_provenance(ctx: Context) -> tuple[int, int, int, int]:
     """Combien de services ont été **vus** par l'outil, et comment.
 
     Un service importé (`method == "scanner"`) vient d'un fichier tiers : personne
@@ -143,10 +143,13 @@ def _service_provenance(ctx: Context) -> tuple[int, int, int]:
     n'est qu'une déduction du numéro de port. Les présenter comme « joignables »
     ferait passer une affirmation de tiers pour une mesure — d'où ce découpage.
 
-    Retourne ``(sondés, importés, déduits)`` ; le reste (méthode inconnue) n'est
-    compté dans aucune des trois catégories mais reste dans le total.
+    Retourne ``(sondés, importés, déduits, non renseignés)``. Le quatrième compte
+    existe pour que la somme des catégories égale **toujours** le total annoncé :
+    un port remonté sans bloc `<service>` (typiquement `open|filtered`) a une
+    provenance vide, et l'omettre donnerait un décompte qui ne se réconcilie pas —
+    exactement le genre d'incohérence qu'un lecteur remarque en premier.
     """
-    probed = imported = inferred = 0
+    probed = imported = inferred = unknown = 0
     for service in ctx.all_services():
         method = (service.method or "").lower()
         if method == "probed":
@@ -155,7 +158,9 @@ def _service_provenance(ctx: Context) -> tuple[int, int, int]:
             imported += 1
         elif method == "table":
             inferred += 1
-    return probed, imported, inferred
+        else:
+            unknown += 1
+    return probed, imported, inferred, unknown
 
 
 def _risk_score(ctx: Context) -> tuple[int, str]:
@@ -196,7 +201,7 @@ def executive_paragraphs(ctx: Context) -> list[str]:
         return ["La mission n'a analysé aucune cible : aucun constat ne peut être produit."]
 
     counts = _severity_counts(ctx)
-    probed, imported, inferred = _service_provenance(ctx)
+    probed, imported, inferred, unknown = _service_provenance(ctx)
     total = len(ctx.all_services())
     # On ne dit « joignable » que pour ce qui a réellement répondu : un service
     # importé n'a pas été recontacté pendant la mission.
@@ -207,6 +212,8 @@ def executive_paragraphs(ctx: Context) -> list[str]:
         qualifiers.append(f"{imported} issu(s) d'un import scanner, non recontacté(s)")
     if inferred:
         qualifiers.append(f"{inferred} déduit(s) du seul numéro de port")
+    if unknown:
+        qualifiers.append(f"{unknown} sans méthode d'identification consignée")
     surface = f"Cette mission a analysé {len(ctx.hosts)} cible(s) et recense {total} service(s)"
     if qualifiers:
         surface += " (" + ", ".join(qualifiers) + ")"
@@ -715,7 +722,7 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     lines.append("## 1. Synthèse")
     lines.append("")
     lines.append(f"- Hôtes analysés : **{len(ctx.hosts)}**")
-    probed, imported, inferred = _service_provenance(ctx)
+    probed, imported, inferred, unknown = _service_provenance(ctx)
     lines.append(f"- Services recensés : **{len(ctx.all_services())}**")
     if imported:
         lines.append(
@@ -728,6 +735,11 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         )
     if probed:
         lines.append(f"  - dont **{probed}** confirmé(s) par une réponse du service")
+    if unknown:
+        lines.append(
+            f"  - dont **{unknown}** sans méthode d'identification consignée : "
+            "nature du service inconnue, à vérifier manuellement"
+        )
     lines.append(f"- Findings : **{len(ctx.findings)}**")
     counts = _severity_counts(ctx)
     for sev in ("critical", "high", "medium", "low", "info"):

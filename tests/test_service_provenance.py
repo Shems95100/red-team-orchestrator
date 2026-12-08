@@ -36,6 +36,8 @@ def test_executive_summary_no_longer_claims_unprobed_services_are_reachable() ->
     assert "1 confirmé(s) par une réponse directe" in text
     assert "1 issu(s) d'un import scanner, non recontacté(s)" in text
     assert "1 déduit(s) du seul numéro de port" in text
+    # Le quatrième service n'a pas de méthode : il doit être annoncé, pas escamoté.
+    assert "1 sans méthode d'identification consignée" in text
     # La formulation d'avant (« service(s) joignable(s) ») affirmait un fait faux.
     assert "joignable" not in text
 
@@ -49,6 +51,20 @@ def test_markdown_synthesis_splits_service_counts(tmp_path) -> None:
     assert "non revérifiée par cet outil" in text
     assert "dont **1** déduit(s) du seul numéro de port" in text
     assert "dont **1** confirmé(s) par une réponse du service" in text
+    assert "dont **1** sans méthode d'identification consignée" in text
+
+
+def test_provenance_categories_always_add_up_to_the_total() -> None:
+    """Un décompte qui ne se réconcilie pas est le premier défaut qu'on remarque.
+
+    Le rapport annonce « N services » puis détaille des catégories : leur somme
+    doit valoir N, sinon le lecteur conclut à une erreur de calcul.
+    """
+    ctx = _ctx_mixed_provenance()
+    probed, imported, inferred, unknown = reporting._service_provenance(ctx)
+
+    assert (probed, imported, inferred, unknown) == (1, 1, 1, 1)
+    assert probed + imported + inferred + unknown == len(ctx.all_services())
 
 
 def test_markdown_surface_flags_imported_and_inferred_services(tmp_path) -> None:
@@ -94,6 +110,19 @@ def test_html_surface_column_distinguishes_the_three_cases(tmp_path) -> None:
     assert "sondé (réponse réelle)" in text
     # Provenance non consignée par le module : on ne prétend pas qu'elle est sondée.
     assert "non précisée" in text
+
+
+def test_html_and_markdown_agree_on_the_unknown_bucket(tmp_path) -> None:
+    """Les formats partagent la même vue : aucun ne doit oublier la 4e catégorie."""
+    md = reporting.generate(_ctx_mixed_provenance(), tmp_path / "r.md").read_text(
+        encoding="utf-8"
+    )
+    html = generate_html(_ctx_mixed_provenance(), tmp_path / "r.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert "sans méthode d'identification consignée" in md
+    assert escape("sans méthode d'identification consignée") in html
 
 
 def test_probed_services_keep_a_clean_line(tmp_path) -> None:
