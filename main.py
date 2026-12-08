@@ -172,7 +172,7 @@ def build_modules(
         # Import d'abord : s'il fournit des services, NmapRecon n'a plus rien à
         # faire (should_run devient faux) et la mission ne rescanne pas.
         ScannerImport(import_nessus),
-        NmapRecon(stealth=stealth),
+        NmapRecon(stealth=stealth, parallel=settings.max_parallel_hosts),
         OsintRecon(settings=settings),         # phase recon (OSINT passif)
         HttpEnum(stealth=stealth, safe_mode=resolved_mode == "audit"),
         WebProbe(                              # phase enum (preuves web réelles)
@@ -251,7 +251,28 @@ def print_showcase_briefing(args: argparse.Namespace) -> None:
     print("    objective     : validate live attack paths inside the authorized lab scope\n")
 
 
+def _hardening_console() -> None:
+    """Évite le plantage de argparse sur une console Windows non UTF-8.
+
+    `python main.py --help` écrit l'aide sur `sys.stdout` ; une console cp1252
+    lève `UnicodeEncodeError` dès qu'un caractère comme « → » y figure. On garde
+    l'encodage du terminal (les accents restent lisibles) et on remplace
+    seulement les caractères non représentables au lieu d'avorter.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None or stream.encoding is None:
+            continue
+        if stream.encoding.lower().replace("-", "") == "utf8":
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (ValueError, OSError):  # flux redirigé ou déjà fermé
+            continue
+
+
 def main() -> None:
+    _hardening_console()
     print(BANNER)
     p = argparse.ArgumentParser(description="Red Team Orchestrator (usage autorisé uniquement)")
     p.add_argument("--scope", required=True, help="Fichier YAML du périmètre autorisé")
