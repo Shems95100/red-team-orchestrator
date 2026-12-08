@@ -9,7 +9,9 @@ Ce que l'on vérifie, avec des données **réellement capturées** sur le lab :
    nommé) n'est pas traité comme un partage de fichiers ;
 4. une écriture anonyme produit un constat ``high`` confirmé, une simple
    lecture un ``medium`` ;
-5. un échec de script (``ERROR:``) est journalisé, jamais transformé en faille.
+5. un échec de script (``ERROR:``) est journalisé, jamais transformé en faille ;
+6. quand **aucun** script ne répond, la limite déclarée ne nomme une cause que
+   si le XML la soutient (port fermé, service identifié, simple numéro de port).
 """
 
 from __future__ import annotations
@@ -258,6 +260,57 @@ class TestFindings:
         assert not [f for f in context.findings if f.dedup_key == "smb-os-disclosure"]
 
 
+#: Port 445 **fermé** : nmap rend un port sans script. Cas d'un port importé
+#: d'un scan antérieur qui n'écoute plus — la source est périmée, pas la cible.
+CLOSED_PORT = r"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" version="7.991">
+<host><status state="up"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="445"><state state="closed" reason="resets" reason_ttl="0"/>
+<service name="microsoft-ds" method="table" conf="3"/></port></ports>
+</host>
+</nmaprun>
+"""
+
+#: Port 445 **ouvert** mais identifié par table seulement : c'est la signature du
+#: serveur SMB livré avec Windows (PID 4), qui ne parle pas SMB aux scripts nmap.
+OPEN_TABLE_ONLY = r"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" version="7.991">
+<host><status state="up"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="445"><state state="open" reason="syn-ack" reason_ttl="128"/>
+<service name="microsoft-ds" method="table" conf="3"/></port></ports>
+</host>
+</nmaprun>
+"""
+
+#: Port ouvert et **Samba identifié** : le service répond, donc le silence vient
+#: des scripts nmap (Samba 3.0.20 refuse le RPC moderne) et non de la cible.
+OPEN_SAMBA = r"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" version="7.991">
+<host><status state="up"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="445"><state state="open" reason="syn-ack" reason_ttl="64"/>
+<service name="netbios-ssn" product="Samba smbd" version="3.0.20-Debian" hostname="34e80a382307" method="probed" conf="10"/></port></ports>
+</host>
+</nmaprun>
+"""
+
+#: Port ouvert, **aucun** élément ``<service>`` : nmap n'a rien su en dire.
+OPEN_UNIDENTIFIED = r"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap" version="7.991">
+<host><status state="up"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="445"><state state="open" reason="syn-ack" reason_ttl="64"/></port></ports>
+</host>
+</nmaprun>
+"""
+
+
 class TestCollectionLimitations:
     """Un échec de collecte doit être **déclaré**, jamais tu ni transformé en constat.
 
@@ -274,36 +327,56 @@ class TestCollectionLimitations:
         )
         return context
 
-    def test_empty_script_pass_on_loopback_names_the_docker_proxy(self, monkeypatch):
-        empty = '<?xml version="1.0"?><nmaprun scanner="nmap"><host><status state="up"/></host></nmaprun>'
+    @staticmethod
+    def _run_against(xml: str, host: str = "127.0.0.1", port: int = 445, monkeypatch=None):
         monkeypatch.setattr(
             enum_smb.subprocess, "run",
-            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, empty, ""),
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, xml, ""),
         )
         monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
-
         context = ctx()
-        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, "127.0.0.1", [4445])
+        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, host, [port])
+        return context
+
+    def test_closed_port_is_reported_as_stale_data(self, monkeypatch):
+        """Le port n'est plus ouvert : le problème est la source, pas un proxy.
+
+        Cas réel : un port importé d'un scan précédent qui n'écoute plus. Accuser
+        Docker Desktop ici enverrait le lecteur enquêter au mauvais endroit.
+        """
+        context = self._run_against(CLOSED_PORT, monkeypatch=monkeypatch)
 
         assert len(context.limitations) == 1
-        assert "127.0.0.1:4445" in context.limitations[0]
-        assert "Docker Desktop" in context.limitations[0], (
-            "sur une adresse locale, la cause probable doit être nommée"
-        )
+        message = context.limitations[0]
+        assert "vu « closed »" in message
+        assert "Docker Desktop" not in message
+        assert "périmée" in message
 
-    def test_empty_script_pass_on_remote_host_does_not_blame_docker(self, monkeypatch):
-        empty = '<?xml version="1.0"?><nmaprun scanner="nmap"><host/></nmaprun>'
-        monkeypatch.setattr(
-            enum_smb.subprocess, "run",
-            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, empty, ""),
-        )
-        monkeypatch.setattr(enum_smb.shutil, "which", lambda name: "nmap")
+    def test_listener_identified_only_by_port_number_points_to_a_local_service(self, monkeypatch):
+        """Sans bannière SMB, l'écoute locale peut être le serveur Windows."""
+        context = self._run_against(OPEN_TABLE_ONLY, monkeypatch=monkeypatch)
 
-        context = ctx()
-        SmbEnum(stealth=enum_smb.get_profile("normal"))._nmap_smb(context, "10.10.10.10", [445])
+        message = context.limitations[0]
+        assert "ne l'identifie que par son numéro" in message
+        assert "netstat -ano" in message, "le lecteur doit pouvoir vérifier lui-même"
+        assert "absence de résultat ne vaut pas" in message
 
-        assert len(context.limitations) == 1
-        assert "Docker Desktop" not in context.limitations[0]
+    def test_identified_service_shifts_blame_to_the_scripts(self, monkeypatch):
+        """Samba identifié mais scripts muets : l'échec est côté nmap."""
+        context = self._run_against(OPEN_SAMBA, monkeypatch=monkeypatch)
+
+        message = context.limitations[0]
+        assert "Samba smbd" in message
+        assert "côté scripts nmap" in message
+        assert "--script-trace" in message
+
+    def test_unidentified_listener_is_stated_as_unknown(self, monkeypatch):
+        """Ni produit ni méthode : on ne prétend rien sur la nature de l'écoute."""
+        context = self._run_against(OPEN_UNIDENTIFIED, monkeypatch=monkeypatch)
+
+        message = context.limitations[0]
+        assert "nature de l'écoute reste inconnue" in message
+        assert "Docker Desktop" not in message
 
     def test_failed_user_enumeration_is_declared(self):
         context = self._report(ERROR_XML)

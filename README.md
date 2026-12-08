@@ -96,6 +96,7 @@ dans le rapport : sans elle, le module ne produit rien plutôt que de deviner.
 | Phase | Module | Rôle | Preuve exigée |
 |---|---|---|---|
 | recon | `NmapRecon` | Ports, services, versions ; distingue un service **sondé** d'une simple hypothèse de table de ports | Sortie XML nmap |
+| recon | `ScannerImport` | Réinjecte un export **Nessus v2** ou **OpenVAS/GVM** (format détecté à la racine) : hôtes, services, constats, CVSS et CVE | Fichier fourni, périmètre appliqué au fichier |
 | recon | `OsintRecon` | OSINT passif (dorks, secrets exposés) sans trafic vers la cible | Source publique citée |
 | enum | `HttpEnum` | Pages, technologies, en-têtes de sécurité | Réponse HTTP capturée |
 | enum | `WebProbe` | Preuves web réelles, captures conservées sur disque | Corps + en-têtes |
@@ -217,8 +218,10 @@ python main.py --scope scope.lab.yaml --targets 127.0.0.1 \
 # 4) Mission complète automatisée + rapport HTML/PDF
 python main.py --auto --scope scope.lab.yaml --targets 127.0.0.1 --report reports/mission.md
 
-# 5) Repartir d'un scan existant, sans rescanner
-python main.py --scope scope.yaml --import-nessus audit.nessus --mode audit
+# 5) Repartir d'un scan existant, sans rescanner (Nessus ou OpenVAS :
+#    le format est détecté à la racine du fichier)
+python main.py --scope scope.yaml --import-scan audit.nessus --mode audit
+python main.py --scope scope.yaml --import-scan export-gvm.xml --mode audit
 ```
 
 Sorties générées à côté du rapport : `.md`, `.json`, `.html`, `.pdf`, plus les
@@ -235,23 +238,44 @@ preuves HTTP capturées dans `reports/evidence/`.
 | `--exploit-min-severity` | Seuil de gravité minimal avant PoC. |
 | `--dry-run` | Vérifie les préconditions sans lancer les PoC. |
 | `--report-dir` | Dossier des exports et des preuves. |
-| `--import-nessus` | Repartir d'un export Nessus v2 au lieu de rescanner. |
+| `--import-scan` | Repartir d'un export scanner (Nessus v2 ou OpenVAS) au lieu de rescanner. |
 | `RTO_MAX_PARALLEL_HOSTS` | Hôtes scannés simultanément (défaut 4, `1` = séquentiel). |
 
-### Repartir d'un scan existant (`--import-nessus`)
+### Repartir d'un scan existant (`--import-scan`)
 
-Sur un vrai terrain, le scan est souvent déjà fait. Ce mode reprend un export
-Nessus v2 et réinjecte ses **hôtes**, ses **services** et ses **constats** dans
-la même chaîne : raisonnement, scoring, remédiation, rapport en quatre formats.
+Sur un vrai terrain, le scan est souvent déjà fait. Ce mode reprend un export de
+scanner et réinjecte ses **hôtes**, ses **services** et ses **constats** dans la
+même chaîne : raisonnement, scoring, remédiation, rapport en quatre formats. Le
+format est détecté sans option : la racine du document suffit
+(`NessusClientData_v2` pour Nessus, `get_reports_response` pour OpenVAS/GVM).
 
 ```bash
-python main.py --scope scope.yaml --import-nessus audit.nessus --mode audit
+python main.py --scope scope.yaml --import-scan audit.nessus --mode audit
+python main.py --scope scope.yaml --import-scan export-gvm.xml --mode audit
 ```
 
-Aucune cible en argument n'est nécessaire : les hôtes viennent du fichier. Et
-`nmap` n'est **pas** relancé — le module d'import passe en premier, si bien que
-la reconstruction de la cartographie devient sans objet. C'est un gain de temps
-réel sur un périmètre déjà cartographié.
+`--import-nessus` reste accepté comme alias. Aucune cible en argument n'est
+nécessaire : les hôtes viennent du fichier. Et `nmap` n'est **pas** relancé — le
+module d'import passe en premier, si bien que la reconstruction de la cartographie
+devient sans objet (`nmap-recon` est marqué « sans objet » dans le journal). C'est
+un gain de temps réel sur un périmètre déjà cartographié.
+
+Les deux formats ne se lisent pas de la même façon, et le connecteur suit le
+format plutôt que de le normaliser à l'aveugle :
+
+| Donnée | Nessus v2 | OpenVAS / GVM |
+|---|---|---|
+| Sévérité | `severity` numérique du `ReportItem` (0–4) | bande CVSS calculée sur le score du résultat, sinon `threat` (`Low`/`Medium`/`High`…) |
+| Score CVSS | `cvss3_base_score` | `severity` du résultat (0–10), sinon `nvt/cvss_base` |
+| Port | attribut `port` | texte `443/tcp` du nœud `<port>` |
+| Identité du constat | `pluginID` + `pluginName` | `oid` du `nvt` + `name` |
+| Références | `cve` / `xref` | `<refs><ref type="cve">` |
+| Remédiation | `solution` du plugin | `solution` du `nvt` |
+
+Ce qui est **mesuré** sur un export GVM réel importé de bout en bout : format
+reconnu `openvas`, 1 hôte, 3 constats, mention « 3 score(s) CVSS repris du
+scanner », score de mission **34 (FAIBLE)**, et `nmap-recon` bien passé en « sans
+objet ».
 
 Quatre garanties sont conservées, parce qu'importer un fichier ne doit pas
 contourner les règles du bot :
@@ -269,9 +293,10 @@ pas comme une estimation. La solution proposée par le plugin sert de remédiati
 quand elle existe. Les doublons sont regroupés par cause racine : le même plugin
 sur deux ports reste **une** faiblesse.
 
-Limite assumée : seul le format **Nessus v2** est pris en charge (structure
-vérifiée sur la documentation Tenable, testée sur échantillon conforme).
-OpenVAS n'est pas encore implémenté, et le README ne le prétend pas.
+Limites assumées : seuls **Nessus v2** et **OpenVAS/GVM** sont pris en charge.
+Un export d'un autre scanner est refusé avec un message explicite plutôt que
+mal interprété (`ValueError` nommant les racines acceptées). Un constat importé
+reste `confidence: scanner` : le fichier affirme, le bot n'a pas vérifié.
 
 ### Parallélisme borné du scan
 
@@ -391,7 +416,7 @@ prouve rien et en déclenche une. Les limites d'un même hôte sont agrégées e
 seule ligne (les ports concernés y sont nommés), pour ne pas donner l'impression
 d'un incident multiple.
 
-Trois modules déclarent aujourd'hui leurs angles morts :
+Les situations suivantes sont déclarées aujourd'hui :
 
 | Situation | Ce que le rapport dit |
 |---|---|
@@ -402,6 +427,33 @@ Trois modules déclarent aujourd'hui leurs angles morts :
 
 Le pendant compte autant : une réponse explicite ne déclenche rien. Un `404` du
 NVD (« aucune CVE pour ce produit ») est une information, pas un angle mort.
+
+### `127.0.0.1:445` est le SMB de Windows, pas celui du lab
+
+Le lab publie SMB sur des ports hauts (`4445` et `4139`) précisément parce que le
+système hôte occupe déjà `445` et `139` (cf. `docker-compose.yml`). Sur une machine
+Windows, une cible `127.0.0.1` désigne la machine elle-même : le port `445` y est
+tenu par le serveur SMB du système, pas par Samba. Mesures relevées sur le poste :
+
+| Observation | Valeur relevée |
+|---|---|
+| état du port (nmap 7.991) | `open` |
+| identification du service | `name="microsoft-ds" method="table"` — aucune bannière, donc aucune version |
+| scripts SMB avec `--script-args=smbport=445` | aucune sortie de script |
+| propriétaire de l'écoute | PID **4** (`System`), relevé par `netstat -ano` puis `tasklist` |
+
+Conséquence pratique : une mission sur `127.0.0.1` ne teste pas Metasploitable, et
+l'absence de partages SMB sur ce port ne dit rien du lab. Le module ne devine donc
+plus la cause : il déclare trois situations distinctes, selon ce que nmap a
+réellement vu —
+
+- **port vu `closed`** : la donnée amont est périmée (`déjà fermé depuis le scan
+  importé`), ce qui désigne la source et non la cible ;
+- **port ouvert, identifié par son seul numéro** (`method="table"`) : la nature de
+  l'écoute n'est pas établie, et le rapport cite `netstat -ano` / `tasklist` pour
+  que le lecteur tranche lui-même ;
+- **service identifié** (ex. `Samba smbd 3.0.20`) : le service répond, donc l'échec
+  est côté scripts nmap, et le rapport conseille `--script-trace`.
 
 ### Docker Desktop : le proxy de port publié bloque l'énumération de comptes SMB
 
@@ -439,7 +491,10 @@ reproduisant en direct, sans lui :
 **Interprétation** — hypothèse, non prouvée au niveau paquet : l'énumération SAMR
 enchaîne de nombreuses transactions MSRPC sur canal nommé, et le proxy de Docker
 Desktop les rompt. Le relais `socat`, qui relaie le même flux en TCP simple,
-fonctionne, ce qui écarte le serveur.
+fonctionne, ce qui écarte le serveur. Cette piste ne vaut **que** pour un port
+publié par un conteneur (`4445`, `4139`) : elle ne s'applique jamais à `445`, qui
+appartient au système. Le rapport la présente donc comme une piste à vérifier, pas
+comme une cause établie.
 
 **Conséquence à retenir** : sur un lab joint par port publié, une **absence** de
 comptes SMB ne vaut pas absence d'exposition. Le module ne transforme jamais un
@@ -525,7 +580,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Angles morts de collecte déclarés par le rapport (section « Limites de la collecte »)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
-- [ ] Connecteur **OpenVAS** (format `get_reports_response`)
+- [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)
 - [x] Exécution parallèle bornée multi-cibles (ordre d'application stable, `ghost` séquentiel)
 - [ ] Tableau de bord web (FastAPI + HTMX)
 - [ ] Signatures de détection (mapping MITRE D3FEND côté Blue Team)

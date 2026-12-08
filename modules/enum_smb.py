@@ -375,10 +375,12 @@ class SmbEnum(Module):
                                  timeout=NMAP_SCRIPT_TIMEOUT, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             ctx.log(self.name, f"Timeout des scripts nmap SMB sur {host}:{port}")
-            return
+            return False, False
         scripts = self.parse_nmap_scripts(res.stdout or "")
         if not scripts:
-            self._declare_missing_scripts(ctx, host, port)
+            # On passe le XML : sans lui, on ne peut pas distinguer « port ouvert
+            # mais illisible » de « port fermé depuis le scan importé ».
+            self._declare_missing_scripts(ctx, host, port, res.stdout or "")
             return False, False
         self._report_nmap_scripts(ctx, host, port, scripts)
         return True, "smb-enum-users" in scripts
@@ -399,33 +401,101 @@ class SmbEnum(Module):
             "donc pas démontrée, seulement l'absence de réponse."
         )
         if host in LOOPBACK_HOSTS:
+            # Piste mesurée sur le lab (seul smb-enum-users se perd à travers un
+            # port publié, les partages non), mais jamais prouvée sur cette cible :
+            # on la présente comme une piste à vérifier, pas comme une cause.
             message += (
-                " Cause probable : port publié par Docker Desktop, dont le proxy "
-                "rompt l'énumération MSRPC (constaté sur le lab)."
+                " Piste non vérifiée ici : si ce port est publié par un conteneur "
+                "Docker Desktop, son proxy peut rompre l'énumération MSRPC (mesuré "
+                "sur le lab). Relancer la collecte depuis le réseau Docker du "
+                "conteneur pour trancher."
             )
         ctx.add_limitation(self.name, message)
 
-    def _declare_missing_scripts(self, ctx: Context, host: str, port: int) -> None:
-        """Déclare honnêtement une passe de scripts SMB qui n'a rien rendu.
+    def _declare_missing_scripts(
+        self, ctx: Context, host: str, port: int, xml_text: str = ""
+    ) -> None:
+        """Déclare une passe de scripts SMB muette, en disant ce qui est **observé**.
 
-        Un script muet n'est pas un serveur durci : sans cette déclaration, le
-        rapport laisserait croire que l'énumération SMB a été vérifiée. Sur un
-        port publié par Docker Desktop, le proxy en espace utilisateur rompt les
-        transactions MSRPC ; le message le dit, pour que le lecteur relance la
-        collecte au bon endroit au lieu de conclure à une absence d'exposition.
+        Trois situations produisent le même silence, et elles n'appellent pas la
+        même conclusion :
+
+        * le port n'est plus ouvert — la donnée amont est périmée, et le problème
+          n'est pas la cible mais la source ;
+        * le port répond mais nmap ne l'identifie que par son numéro, faute de
+          bannière SMB — sur un poste local, l'écoute peut être le serveur SMB du
+          système et non le conteneur du lab ;
+        * le port répond et le service est identifié — l'échec est alors côté
+          scripts, pas côté cible.
+
+        Sans cette distinction, le rapport accuserait un composant au hasard. Le
+        message ne nomme donc une cause que lorsqu'une observation la soutient.
         """
-        message = (
-            f"Scripts nmap SMB sans résultat sur {host}:{port} : ni partages ni "
-            "comptes n'ont pu être énumérés par ce chemin."
-        )
-        if host in LOOPBACK_HOSTS:
-            message += (
-                " Port vraisemblablement publié par Docker Desktop, dont le proxy "
-                "rompt l'énumération MSRPC : relancer la mission depuis le réseau "
-                "Docker du lab (ou sur un hôte où le 445 est natif) pour obtenir les "
-                "comptes."
+        state, _svc, product, method = self._nmap_port_facts(xml_text, port)
+
+        if state != "open":
+            ctx.add_limitation(
+                self.name,
+                f"Port {port} sur {host} annoncé par les données amont mais vu "
+                f"« {state} » par nmap : la source est périmée ou le flux est "
+                "filtré. L'énumération SMB n'a donc pas eu lieu.",
             )
-        ctx.add_limitation(self.name, message)
+            return
+
+        head = (
+            f"Scripts nmap SMB sans résultat sur {host}:{port} : ni partages ni "
+            "comptes n'ont pu être énumérés. Une absence de résultat ne vaut pas "
+            "absence d'exposition."
+        )
+        if product:
+            ctx.add_limitation(
+                self.name,
+                head + f" Le service répond pourtant et s'identifie comme « {product} » : "
+                "l'échec est donc côté scripts nmap, pas côté cible. Relancer avec "
+                "--script-trace, ou interroger le conteneur directement.",
+            )
+            return
+        if method == "table":
+            ctx.add_limitation(
+                self.name,
+                head + " Un service répond, mais nmap ne l'identifie que par son numéro "
+                "de port (aucune bannière SMB lue). Cause non établie : sur un poste "
+                f"local, {host} désigne la machine elle-même — sous Windows, c'est "
+                "souvent le serveur SMB du système, pas le conteneur du lab. Vérifier "
+                "qui écoute (netstat -ano puis tasklist) avant de conclure, et cibler "
+                "le conteneur par son adresse ou depuis le réseau Docker.",
+            )
+            return
+        ctx.add_limitation(
+            self.name,
+            head + " nmap n'a pas non plus identifié le service : la nature de "
+            "l'écoute reste inconnue.",
+        )
+
+    @staticmethod
+    def _nmap_port_facts(xml_text: str, port: int) -> tuple[str, str, str, str]:
+        """Ce que nmap a **observé** sur un port : (état, service, produit, méthode).
+
+        L'état vaut ``unknown`` quand le XML ne dit rien de ce port (sortie
+        tronquée, hôte injoignable). On ne suppose alors ni ouvert ni fermé.
+        """
+        raw = _DOCTYPE_RE.sub("", xml_text or "")
+        if not raw.strip():
+            return "unknown", "", "", ""
+        try:
+            root = ET.fromstring(raw)  # noqa: S314 — DTD neutralisée ci-dessus
+        except ET.ParseError:
+            return "unknown", "", "", ""
+        for port_el in root.iter("port"):
+            if (port_el.get("portid") or "").strip() != str(port):
+                continue
+            state_el = port_el.find("state")
+            state = ((state_el.get("state") if state_el is not None else "") or "unknown")
+            svc = port_el.find("service")
+            if svc is None:
+                return state, "", "", ""
+            return state, svc.get("name") or "", svc.get("product") or "", svc.get("method") or ""
+        return "unknown", "", "", ""
 
     @staticmethod
     def parse_nmap_scripts(xml_text: str) -> dict[str, ET.Element]:
