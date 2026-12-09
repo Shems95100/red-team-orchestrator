@@ -703,8 +703,21 @@ def _narrative(ctx: Context, hypotheses: Sequence[Hypothesis], paths: Sequence[A
     """Récit du raisonnement — c'est la section « comment le bot a décidé »."""
     lines: list[str] = []
     services = ctx.all_services()
+    # Même exigence que le rapport : ce qui vient d'un fichier scanner n'a pas
+    # été observé par cet outil, et ne doit donc pas être annoncé comme tel.
+    imported = sum(
+        1 for svc in services if (svc.method or "").lower() == "scanner"
+    )
+    origin = (
+        f" dont {imported} issu(s) d'un import scanner, non recontacté(s)"
+        if imported
+        else ""
+    )
+    # « Observé » et « non recontacté » dans la même phrase se contrediraient :
+    # quand une partie vient d'un fichier, on dit « relevé », qui reste vrai.
+    verb = "relevé" if imported else "observé"
     lines.append(
-        f"J'ai observé {len(ctx.hosts)} hôte(s) et {len(services)} service(s) exposé(s). "
+        f"J'ai {verb} {len(ctx.hosts)} hôte(s) et {len(services)} service(s){origin}. "
         f"J'en déduis {len(hypotheses)} hypothèse(s) d'attaque, dont "
         f"{sum(1 for h in hypotheses if h.status == 'confirmed')} confirmée(s) et "
         f"{sum(1 for h in hypotheses if h.status == 'supported')} fortement appuyée(s)."
@@ -716,9 +729,35 @@ def _narrative(ctx: Context, hypotheses: Sequence[Hypothesis], paths: Sequence[A
         )
         return lines
 
-    top = sorted(hypotheses, key=lambda h: h.expected_risk(), reverse=True)[:3]
-    details = ", ".join(f"« {h.title} » ({h.probability:.0%})" for h in top)
-    lines.append(f"Les risques les plus probables sont : {details}.")
+    # Les hypothèses sont instanciées **par service** : deux ports portant la
+    # même faiblesse produisaient « X (85%), X (85%) », qui se lit comme un
+    # doublon de calcul. On regroupe donc par titre et on dit combien de
+    # services sont concernés.
+    grouped: dict[str, list[Hypothesis]] = {}
+    for hypothesis in hypotheses:
+        grouped.setdefault(hypothesis.title, []).append(hypothesis)
+
+    ranked = sorted(
+        grouped.items(),
+        key=lambda item: max(h.expected_risk() for h in item[1]),
+        reverse=True,
+    )[:3]
+
+    def _describe(title: str, group: list[Hypothesis]) -> str:
+        covered = {h.service_key for h in group}  # pas `services` : déjà pris plus haut
+        probability = max(h.probability for h in group)
+        suffix = f", sur {len(covered)} services" if len(covered) > 1 else ""
+        return f"« {title} » ({probability:.0%}{suffix})"
+
+    details = ", ".join(_describe(title, group) for title, group in ranked)
+    # Le classement est fait par risque attendu (probabilité × impact), pas par
+    # probabilité seule : un 55 % sur une faille grave passe avant un 75 % sur
+    # une faille mineure. La phrase doit donc le dire, sinon le lecteur croit à
+    # une erreur de tri.
+    lines.append(
+        "Les risques prioritaires, classés par probabilité × impact, sont : "
+        f"{details}."
+    )
 
     if paths:
         best = paths[0]
