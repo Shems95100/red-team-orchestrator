@@ -11,6 +11,7 @@ de port reste une tentative.
 
 import ipaddress
 
+from core import reporting
 from core.context import Context, Finding, Service
 from core.scope import Scope
 from core.stealth import StealthProfile, get_profile
@@ -184,3 +185,19 @@ def test_identity_module_reports_smb_evidence_in_the_report_language() -> None:
     )
     # L'ancienne preuve était rédigée en anglais dans un rapport français.
     assert "SMB exposure" not in smb[0].evidence
+
+
+# --------------------------------------------------------------------------- #
+# Rendu final : la prudence doit survivre jusqu'au Markdown livré
+# --------------------------------------------------------------------------- #
+
+def test_rendered_markdown_repeats_the_scanner_caveat(tmp_path) -> None:
+    ctx = _ctx(_svc(3389, "ms-wbt-server", "scanner"))
+    WinRmEnum(stealth=_FAST).run(ctx, _scope())
+
+    out = reporting.generate(ctx, tmp_path / "rapport.md", scope=_scope())
+    text = out.read_text(encoding="utf-8")
+
+    assert "annoncés par un rapport scanner, non recontactés : 3389" in text
+    # Le rapport livré ne doit jamais reprendre la formulation d'une mesure.
+    assert "vus par cet outil : 3389" not in text
