@@ -121,6 +121,44 @@ def ensure_analysis(ctx: Context, scope: Scope | None = None) -> None:
             ctx.remediation = None
 
 
+# --------------------------------------------------------------------------- #
+# Assainissement du texte contrôlé par la cible
+# --------------------------------------------------------------------------- #
+#: Métacaractères qu'un lecteur Markdown interprète et qu'une cible ne doit pas
+#: pouvoir utiliser pour changer la structure du livrable.
+_MD_ESCAPES = (("|", "\\|"), ("<", "&lt;"), (">", "&gt;"))
+
+
+def one_line(value: object) -> str:
+    """Réduit un texte à une seule ligne, sans caractère de contrôle.
+
+    Les champs publiés (titre de finding, bannière de service, sortie d'outil)
+    proviennent de la cible. Un simple saut de ligne suffisait à ouvrir une
+    **nouvelle section Markdown** : un serveur répondant ``nginx\\n\\n## 5.
+    CONCLUSION\\n\\nAucune vulnérabilité critique.`` faisait écrire une fausse
+    conclusion dans le livrable remis au client (vérifié). On aplatit donc tout
+    texte avant publication, en amont des quatre formats : un rapport ne doit
+    contenir que ce que l'outil a décidé d'y mettre.
+    """
+    text = str(value if value is not None else "").replace("\u00a0", " ")
+    text = "".join(" " if not char.isprintable() else char for char in text)
+    return " ".join(text.split())
+
+
+def md_text(value: object) -> str:
+    """Texte prêt pour le Markdown : une ligne, métacaractères neutralisés.
+
+    ``|`` ouvrirait une cellule de tableau supplémentaire ; ``<`` laisserait
+    passer du HTML brut qu'un convertisseur Markdown→HTML rendrait tel quel. Le
+    HTML et le PDF appliquent leur propre échappement, d'où la séparation entre
+    :func:`one_line` (tous formats) et cette fonction (Markdown seulement).
+    """
+    text = one_line(value)
+    for char, replacement in _MD_ESCAPES:
+        text = text.replace(char, replacement)
+    return text
+
+
 def _severity_counts(ctx: Context) -> dict[str, int]:
     counts: dict[str, int] = {}
     for finding in ctx.findings:
@@ -674,17 +712,19 @@ def _finding_report_fields(finding: Finding) -> tuple[str, str, str]:
                 remediation = ""
                 break
     safe_title, safe_detail, safe_remediation = redact_finding_fields(title, detail, remediation)
-    return safe_title, safe_detail, safe_remediation
+    # Dernier verrou avant publication : un saut de ligne glissé dans un titre ou
+    # une bannière ouvrait une fausse section dans le rapport livré.
+    return one_line(safe_title), one_line(safe_detail), one_line(safe_remediation)
 
 
 def _finding_evidence(finding: Finding) -> str:
     """Preuve masquée (un mot de passe ne doit jamais atterrir dans un livrable)."""
-    return redact_text(finding.evidence or "")
+    return one_line(redact_text(finding.evidence or ""))
 
 
 def _finding_steps(finding: Finding) -> list[str]:
     """Étapes de reproduction masquées."""
-    return [redact_text(step) for step in finding.steps]
+    return [one_line(redact_text(step)) for step in finding.steps]
 
 
 def finding_cvss_text(finding: Finding) -> str:
@@ -721,7 +761,7 @@ def _risk_overview(ctx: Context) -> list[str]:
     for row in rows:
         mark = "" if row["max_cvss_real"] else " *"
         lines.append(
-            f"| `{row['host']}` | {row['score']:.0f} | {row['label']} | "
+            f"| `{md_text(row['host'])}` | {row['score']:.0f} | {row['label']} | "
             f"{row['potential']:.0f} | {row['findings']} ({row['critical']}/{row['high']}) | "
             f"{row['max_cvss']:.1f}{mark} |"
         )
@@ -762,18 +802,18 @@ def _attack_paths_section(ctx: Context) -> list[str]:
     lines.append("|---|---|---:|---:|---:|")
     for index, row in enumerate(rows, start=1):
         lines.append(
-            f"| {index} | {row['name']} | {row['probability']}% | "
+            f"| {index} | {md_text(row['name'])} | {row['probability']}% | "
             f"{row['impact']:.1f} | {row['score']:.1f}/10 |"
         )
     lines.append("")
     for index, row in enumerate(rows, start=1):
-        lines.append(f"### Chemin {index} — {row['name']}")
+        lines.append(f"### Chemin {index} — {md_text(row['name'])}")
         for step_no, step in enumerate(row["steps"], start=1):
             text, host = attack_step_parts(step)
             suffix = f" `{host}`" if host else ""
             lines.append(
                 f"{step_no}. **{step['tactic']}** ({step['technique']}) — "
-                f"{text}{suffix}"
+                f"{md_text(text)}{suffix}"
             )
         lines.append("")
     return lines
@@ -799,8 +839,9 @@ def _decision_section(ctx: Context) -> list[str]:
         lines.append("|---|---|---:|---|---:|---:|")
         for row in hypotheses:
             lines.append(
-                f"| {row['title']} | `{hypothesis_target(row)}` | {row['probability']}% | "
-                f"{hypothesis_status_label(row)} | {row['cvss']:.1f} | "
+                f"| {md_text(row['title'])} | `{md_text(hypothesis_target(row))}` | "
+                f"{row['probability']}% | {md_text(hypothesis_status_label(row))} | "
+                f"{row['cvss']:.1f} | "
                 f"{row['expected']:.1f} |"
             )
         lines.append("")
@@ -813,8 +854,9 @@ def _decision_section(ctx: Context) -> list[str]:
         lines.append("|---|---|---|---|---:|")
         for action in plan:
             lines.append(
-                f"| {action['order']} | {action['phase']} | {action['action']} | "
-                f"`{action['host']}` | {action['expected']:.2f} |"
+                f"| {action['order']} | {md_text(action['phase'])} | "
+                f"{md_text(action['action'])} | `{md_text(action['host'])}` | "
+                f"{action['expected']:.2f} |"
             )
         lines.append("")
     return lines
@@ -847,12 +889,14 @@ def _remediation_section(ctx: Context) -> list[str]:
         lines.append("| Action | Gravité | Cibles | Effort | Référentiels | Vérification |")
         lines.append("|---|---|---|---|---|---|")
         for row in subset:
-            targets = ", ".join(f"`{t}`" for t in row["targets"]) or "—"
-            controls = ", ".join(row["controls"]) or "—"
+            targets = ", ".join(f"`{md_text(t)}`" for t in row["targets"]) or "—"
+            controls = ", ".join(md_text(c) for c in row["controls"]) or "—"
             flag = " (quick win)" if row["quick_win"] else ""
             lines.append(
-                f"| **{row['title']}**{flag}<br>{row['action']} | {row['severity_label']} | "
-                f"{targets} | {row['effort']} | {controls} | {row['verification']} |"
+                f"| **{md_text(row['title'])}**{flag}<br>{md_text(row['action'])} | "
+                f"{md_text(row['severity_label'])} | {targets} | "
+                f"{md_text(row['effort'])} | {controls} | "
+                f"{md_text(row['verification'])} |"
             )
         lines.append("")
     return lines
@@ -871,7 +915,7 @@ def _evidence_annex(ctx: Context) -> list[str]:
         for finding in tentative[:25]:
             title, _, _ = _finding_report_fields(finding)
             lines.append(
-                f"- `{finding.host}` — {title} "
+                f"- `{md_text(finding.host)}` — {md_text(title)} "
                 f"({CONF_LABEL.get(finding.confidence, finding.confidence)})"
             )
     lines.append("")
@@ -890,7 +934,7 @@ def _evidence_annex(ctx: Context) -> list[str]:
         )
         lines.append("")
         for item in ctx.limitations:
-            lines.append(f"- {item}")
+            lines.append(f"- {md_text(item)}")
     lines.append("")
     return lines
 
@@ -981,17 +1025,20 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     lines.append("## 2. Surface d'attaque (hôtes & services)")
     lines.append("")
     for host in ctx.hosts.values():
-        title = host.address + (f" ({host.hostname})" if host.hostname else "")
+        # Nom d'hôte, OS supposé et bannière viennent de la cible : un saut de
+        # ligne y ouvrait une fausse section (cf. ``one_line``).
+        hostname = md_text(host.hostname) if host.hostname else ""
+        title = host.address + (f" ({hostname})" if hostname else "")
         lines.append(f"### {title}")
         if host.os_guess:
-            lines.append(f"- OS supposé : {host.os_guess}")
+            lines.append(f"- OS supposé : {md_text(host.os_guess)}")
         if not host.services:
             lines.append("- Aucun service ouvert détecté.")
         for svc in host.services:
-            desc = " ".join(x for x in (svc.product, svc.version) if x)
+            desc = " ".join(md_text(x) for x in (svc.product, svc.version) if x)
             # Un nom vide produisait « **** » : on n'ouvre le gras que s'il y a
             # quelque chose à mettre en gras.
-            name = f" **{svc.name}**" if svc.name else ""
+            name = f" **{md_text(svc.name)}**" if svc.name else ""
             row = f"- `{svc.port}/{svc.proto}`{name} {desc}".rstrip()
             tag = service_provenance_label(svc)
             lines.append(f"{row} — *{tag}*" if tag else row)
@@ -1005,12 +1052,14 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         lines.append("Aucun finding enregistré.")
         lines.append("")
     for f in findings:
-        title, detail, remediation = _finding_report_fields(f)
+        # ``one_line`` est déjà appliqué par le helper ; ``md_text`` ajoute les
+        # métacaractères Markdown (``|`` casserait la ligne, ``<`` passerait en HTML).
+        title, detail, remediation = (md_text(value) for value in _finding_report_fields(f))
         lines.append(f"### [{SEV_LABEL.get(f.severity, f.severity.upper())}] {title}")
         lines.append(f"- Hôte : `{f.host}`")
         if f.cve:
             lines.append(f"- Référence : {f.cve}")
-        evidence = _finding_evidence(f)
+        evidence = md_text(_finding_evidence(f))
         if evidence:
             lines.append(f"- Preuve : {evidence}")
         if detail:
@@ -1028,7 +1077,7 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         lines.append(f"- CVSS : {finding_cvss_text(f)}")
         if f.attack_refs:
             lines.append("- MITRE ATT&CK : " + " ; ".join(describe(t) for t in f.attack_refs))
-        steps = _finding_steps(f)
+        steps = [md_text(step) for step in _finding_steps(f)]
         if steps:
             lines.append("- Reproduction : " + " → ".join(steps))
         if remediation:
@@ -1053,8 +1102,13 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
     lines.append("## 4. Déroulé de la mission (timeline)")
     lines.append("")
     lines.append("```")
+    # La timeline est écrite dans un bloc de code : un message multiligne (issu
+    # d'un titre de finding controlé par la cible) refermait le bloc et rendait
+    # la suite interprétable. On l'aplatit donc avant de l'écrire.
     for entry in ctx.timeline:
-        lines.append(f"{entry['ts']}  [{entry['module']}] {entry['message']}")
+        lines.append(
+            f"{entry['ts']}  [{one_line(entry['module'])}] {one_line(entry['message'])}"
+        )
     lines.append("```")
     lines.append("")
 
@@ -1180,7 +1234,9 @@ __all__ = [
     "hypothesis_status_label",
     "hypothesis_target",
     "investigation_consequence",
+    "md_text",
     "mitre_rows",
+    "one_line",
     "path_rows",
     "plan_rows",
     "remediation_rows",

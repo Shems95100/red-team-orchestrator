@@ -47,6 +47,7 @@ Ce projet automatise le second autant que possible :
 | Rapport illisible pour un décideur | Résumé exécutif non technique + tableau de risque en page 1. |
 | Aucune aide à la correction | Plan P1→P4 avec SLA, référentiels CIS / ANSSI et procédure de vérification. |
 | Scope « à peu près » respecté | Scope gate fail-closed : hôte **et** port **et** protocole, DNS vérifié, redirections contrôlées. |
+| Une cible hostile qui réécrit le rapport | Bannière et titres venant de la cible aplatis sur une ligne (`one_line`), métacaractères Markdown neutralisés (`md_text`) : une réponse `nginx\n\n## 5. CONCLUSION` ne crée plus de fausse section. |
 
 ---
 
@@ -397,12 +398,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 582 tests, aucun accès réseau
+python -m pytest -q                     # 600 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **582 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **600 tests** passent en moins de 9 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -595,6 +596,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Angles morts de collecte déclarés par le rapport (section « Limites de la collecte »)
 - [x] Provenance des ports importés : jamais présentés comme « vus par cet outil »
 - [x] Exigence de preuve effective en CLI (elle était inatteignable dans le câblage)
+- [x] Rapport non forgeable : texte contrôlé par la cible aplati, métacaractères Markdown neutralisés
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
 - [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)
