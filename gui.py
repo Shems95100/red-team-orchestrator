@@ -13,6 +13,10 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 ROOT_DIR = Path(__file__).resolve().parent
 MAIN_SCRIPT = ROOT_DIR / "main.py"
+# Même valeur par défaut que la CLI : les rapports vont dans reports/, ignoré
+# par git, au lieu de la racine du dépôt. Le GUI passe toujours --report
+# explicitement, donc ce choix ne dépend pas du défaut de main.py.
+DEFAULT_REPORT = "reports/rapport.md"
 
 
 class RedTeamLauncherGUI:
@@ -59,7 +63,7 @@ class RedTeamLauncherGUI:
 
         self.scope_var = tk.StringVar(value="scope.yaml")
         self.targets_var = tk.StringVar(value="")
-        self.report_var = tk.StringVar(value="rapport.md")
+        self.report_var = tk.StringVar(value=DEFAULT_REPORT)
         self.nvd_key_var = tk.StringVar(value="")
         self.stealth_var = tk.StringVar(value="quiet")
         self.mode_var = tk.StringVar(value="audit")
@@ -227,7 +231,7 @@ class RedTeamLauncherGUI:
         if targets:
             command.extend(["--targets", *targets])
 
-        report = self.report_var.get().strip() or "rapport.md"
+        report = self.report_var.get().strip() or DEFAULT_REPORT
         command.extend(["--report", report])
         command.extend(["--stealth", self.stealth_var.get().strip()])
 
@@ -269,7 +273,7 @@ class RedTeamLauncherGUI:
         self.log_box.configure(state="disabled")
 
     def open_report(self) -> None:
-        report_path = Path(self.report_var.get().strip() or "rapport.html")
+        report_path = Path(self.report_var.get().strip() or DEFAULT_REPORT)
         candidate = report_path if report_path.exists() else ROOT_DIR / report_path
         if candidate.exists():
             try:

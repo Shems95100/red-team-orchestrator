@@ -391,13 +391,13 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 499 tests, aucun accès réseau
+python -m pytest -q                     # 539 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **499 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
-- **Couverture : 93 % sur `core/`, 86 % sur `core/` + `modules/`** (mesurée, non estimée) ;
+- **539 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **Couverture : 93 % sur `core/`, 87 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.
@@ -586,6 +586,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Healthcheck Docker fiable (test applicatif réel, sans binaire absent)
 - [x] Limites connues documentées et mesurées (proxy Docker Desktop, rpcclient)
 - [x] Angles morts de collecte déclarés par le rapport (section « Limites de la collecte »)
+- [x] Provenance des ports importés : jamais présentés comme « vus par cet outil »
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
 - [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)

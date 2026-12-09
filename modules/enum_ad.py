@@ -10,7 +10,7 @@ from __future__ import annotations
 from core.context import Context, Finding
 from core.scope import Scope, guard
 from core.stealth import StealthProfile, get_profile
-from modules.base import Module
+from modules.base import Module, port_verdict
 
 
 class AdEnum(Module):
@@ -22,8 +22,11 @@ class AdEnum(Module):
         self.stealth = stealth or get_profile("ghost")
 
     def should_run(self, ctx: Context) -> bool:
+        # 8080 figurait ici mais n'est jamais traité par ``run()`` : un serveur
+        # web déclenchait donc le module pour un passage à vide. On aligne le
+        # déclencheur sur ce que le module sait réellement exploiter.
         candidates = {
-            88, 389, 636, 3268, 3269, 445, 139, 464, 593, 8080
+            88, 389, 636, 3268, 3269, 445, 139, 464, 593
         }
         names = {"ldap", "ldaps", "kerberos", "kpasswd", "microsoft-ds", "smb", "netbios-ssn"}
         return any(
@@ -47,6 +50,10 @@ class AdEnum(Module):
 
             ad_ports = [p for p in ports if p in {88, 389, 636, 3268, 3269, 464}]
             smb_ports = [p for p in ports if p in {445, 139}]
+            # Le module ne contacte rien : la provenance des ports décide de ce
+            # qu'on peut écrire. Un port importé n'a pas été « observé » ici.
+            ad_verdict = port_verdict(ctx, host, ad_ports, "ports d'annuaire")
+            smb_verdict = port_verdict(ctx, host, smb_ports, "ports SMB")
 
             if ad_ports:
                 ctx.add_finding(
@@ -59,7 +66,7 @@ class AdEnum(Module):
                             "Des services LDAP / Kerberos / DC ou leurs équivalents sont visibles. "
                             "Cette combinaison est hautement indicative d’une présence AD."
                         ),
-                        evidence=f"ports AD observés: {ad_ports}",
+                        evidence=ad_verdict.evidence,
                         source_module=self.name,
                         attack_refs=self.attack_refs,
                         remediation=(
@@ -85,7 +92,7 @@ class AdEnum(Module):
                             "Les services SMB et LDAP/Kerberos cohabitent sur la même cible — cela correspond à un "
                             "modèle typique de contrôleur de domaine ou de machine AD importante."
                         ),
-                        evidence=f"SMB {smb_ports} + AD {ad_ports}",
+                        evidence=f"{smb_verdict.evidence} ; {ad_verdict.evidence}",
                         source_module=self.name,
                         attack_refs=["T1018", "T1482"],
                         remediation=(

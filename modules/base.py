@@ -12,9 +12,76 @@ tu hérites de Module, et tu l'enregistres dans main.py. C'est tout.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
+
 from core.context import Context
 from core.exploit_policy import ExploitPolicy
 from core.scope import Scope
+
+
+@dataclass(frozen=True)
+class PortVerdict:
+    """Ce qu'on peut honnêtement affirmer sur une poignée de ports.
+
+    ``confidence`` suit le vocabulaire du rapport (``firm``, ``scanner``,
+    ``tentative``) ; ``evidence`` est la phrase prête à citer, qui dit **comment**
+    ces ports ont été connus — et non seulement qu'ils existent.
+    """
+
+    confidence: str
+    evidence: str
+
+
+def port_verdict(
+    ctx: Context, host: str, ports: Iterable[int], subject: str
+) -> PortVerdict:
+    """Qualifie des ports selon la provenance réelle du service qui les porte.
+
+    Les modules d'énumération AD / Windows déduisent leurs constats de la seule
+    présence de ports : ils ne contactent rien. La provenance de cette donnée
+    décide donc de ce qu'on a le droit d'écrire :
+
+    * ``probed`` — nmap a lu une réponse : « vus par cet outil », confiance ``firm`` ;
+    * ``scanner`` — un fichier tiers l'affirme : confiance ``scanner``, jamais
+      « vu », puisque personne n'a retouché le port ;
+    * ``table`` — simple correspondance de numéro de port : ``tentative`` ;
+    * mélange ou méthode non consignée : ``tentative``.
+
+    Sans cette distinction, une mission démarrée par ``--import-scan`` produisait
+    des constats ``firm`` (« le service RDP est visible ») sur des ports qu'aucun
+    module n'avait observés : le rapport reprenait l'affirmation d'un tiers en la
+    présentant comme une mesure.
+    """
+    wanted = {int(port) for port in ports}
+    listed = ", ".join(str(port) for port in sorted(wanted))
+    services = [
+        svc for svc in ctx.all_services()
+        if svc.host == host and svc.port in wanted
+    ]
+    if not services:
+        return PortVerdict("tentative", f"{subject} absents du contexte : {listed}")
+
+    methods = {(svc.method or "").lower() for svc in services}
+    if methods == {"probed"}:
+        return PortVerdict("firm", f"{subject} vus par cet outil : {listed}")
+    if methods == {"scanner"}:
+        return PortVerdict(
+            "scanner",
+            f"{subject} annoncés par un rapport scanner, non recontactés : {listed}",
+        )
+    if methods == {"table"}:
+        return PortVerdict(
+            "tentative", f"{subject} déduits du seul numéro de port : {listed}"
+        )
+    if "probed" in methods:
+        return PortVerdict(
+            "tentative",
+            f"{subject} d'origine mixte (certains mesurés, d'autres importés) : {listed}",
+        )
+    return PortVerdict(
+        "tentative", f"{subject} de provenance non consignée : {listed}"
+    )
 
 
 class Module:

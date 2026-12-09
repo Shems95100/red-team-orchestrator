@@ -10,7 +10,7 @@ from __future__ import annotations
 from core.context import Context, Finding
 from core.scope import Scope, guard
 from core.stealth import StealthProfile, get_profile
-from modules.base import Module
+from modules.base import Module, port_verdict
 
 
 class WinRmEnum(Module):
@@ -45,6 +45,11 @@ class WinRmEnum(Module):
 
             winrm_ports = [p for p in ports if p in {5985, 5986}]
             rdp_ports = [p for p in ports if p in {3389}]
+            # Ces constats reposent sur la seule présence de ports : ce module ne
+            # contacte rien. Un port importé d'un rapport scanner ne doit donc pas
+            # être présenté comme « visible » par nous (cf. port_verdict).
+            winrm_verdict = port_verdict(ctx, host, winrm_ports, "ports WinRM")
+            rdp_verdict = port_verdict(ctx, host, rdp_ports, "ports RDP")
 
             if winrm_ports:
                 ctx.add_finding(
@@ -57,7 +62,7 @@ class WinRmEnum(Module):
                             "Des ports WinRM / WSMan sont visibles. Cette surface est particulièrement utile pour "
                             "l’authentification Windows ou la gestion distante dans un environnement d’entreprise."
                         ),
-                        evidence=f"ports WinRM observés: {winrm_ports}",
+                        evidence=winrm_verdict.evidence,
                         source_module=self.name,
                         attack_refs=self.attack_refs,
                         remediation=(
@@ -78,12 +83,14 @@ class WinRmEnum(Module):
                         host=host,
                         title="Service RDP visible",
                         severity="medium",
-                        confidence="firm",
+                        # ``firm`` seulement si nmap a réellement lu une réponse ;
+                        # un port importé reste un signalement de scanner.
+                        confidence=rdp_verdict.confidence,
                         detail=(
                             "Le service RDP est visible. En environnement AD, cette exposition augmente fortement le potentiel "
                             "d’accès distant et de mouvement latéral si le périmètre n’est pas strictement contrôlé."
                         ),
-                        evidence=f"ports RDP observés: {rdp_ports}",
+                        evidence=rdp_verdict.evidence,
                         source_module=self.name,
                         attack_refs=["T1021.001"],
                         remediation=(
@@ -108,7 +115,7 @@ class WinRmEnum(Module):
                             "WinRM + RDP sur la même cible indique une surface d’administration Windows très utile pour la "
                             "gestion, l’accès distant et les mouvements de privilèges dans un réseau d’entreprise."
                         ),
-                        evidence=f"WinRM {winrm_ports} + RDP {rdp_ports}",
+                        evidence=f"{winrm_verdict.evidence} ; {rdp_verdict.evidence}",
                         source_module=self.name,
                         attack_refs=["T1021.006", "T1021.001"],
                         remediation=(

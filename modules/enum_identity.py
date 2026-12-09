@@ -11,7 +11,7 @@ from __future__ import annotations
 from core.context import Context, Finding
 from core.scope import Scope, guard
 from core.stealth import StealthProfile, get_profile
-from modules.base import Module
+from modules.base import Module, port_verdict
 
 
 class IdentityEnum(Module):
@@ -59,6 +59,12 @@ class IdentityEnum(Module):
             svc_ports = sorted({svc.port for svc in ctx.all_services() if svc.host == host})
             domain_ports = [p for p in svc_ports if p in {88, 389, 636, 3268, 3269}]
             admin_ports = [p for p in svc_ports if p in {445, 5985, 5986, 3389}]
+            smb_ports = [p for p in svc_ports if p in {445, 139}]
+            # Provenance : ce module ne contacte rien, il corrèle des ports déjà
+            # collectés. Un port importé ne doit pas être présenté comme observé.
+            domain_verdict = port_verdict(ctx, host, domain_ports, "ports d'annuaire")
+            admin_verdict = port_verdict(ctx, host, admin_ports, "ports d'administration")
+            smb_verdict = port_verdict(ctx, host, smb_ports, "ports SMB")
 
             if domain_ports and admin_ports:
                 ctx.add_finding(
@@ -72,7 +78,7 @@ class IdentityEnum(Module):
                             "d’administration Windows. Cela suggère un chemin plausible vers des privilèges élevés "
                             "dans un environnement AD bien structuré."
                         ),
-                        evidence=f"domain={domain_ports}; admin={admin_ports}",
+                        evidence=f"{domain_verdict.evidence} ; {admin_verdict.evidence}",
                         source_module=self.name,
                         attack_refs=self.attack_refs,
                         remediation=(
@@ -98,7 +104,7 @@ class IdentityEnum(Module):
                             "La présence de SMB/NetBIOS sur une cible AD ou Windows est souvent associée à des partages "
                             "administratifs, à des comptes ou à des chemins de délégation de privilèges."
                         ),
-                        evidence=f"SMB exposure on ports {sorted([p for p in svc_ports if p in {445, 139}])}",
+                        evidence=smb_verdict.evidence,
                         source_module=self.name,
                         attack_refs=["T1135", "T1021.002"],
                         remediation=(
