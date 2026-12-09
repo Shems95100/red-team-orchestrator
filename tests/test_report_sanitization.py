@@ -162,6 +162,34 @@ def test_hostname_with_newlines_cannot_forge_a_heading(tmp_path) -> None:
     assert _forged_sections(text) == []
 
 
+def test_hostile_title_cannot_add_a_heading(tmp_path) -> None:
+    """Invariant fort : le nombre de titres ne dépend pas du titre du finding.
+
+    Plus robuste qu'une liste de titres attendus : toute nouvelle ligne de titre,
+    où qu'elle apparaisse (résumé exécutif, remédiation, annexe), fait échouer.
+    """
+    benign = reporting.generate(_ctx(title="Bannière du serveur web divulguée"),
+                                tmp_path / "a.md").read_text(encoding="utf-8")
+    hostile = reporting.generate(_ctx(title=INJECTION),
+                                 tmp_path / "b.md").read_text(encoding="utf-8")
+
+    def headings(text: str) -> list[str]:
+        return [line for line in text.splitlines() if line.lstrip().startswith("#")]
+
+    # Le test ne vaut que si la charge utile traverse réellement le rapport :
+    # elle doit y figurer, aplatie, sans créer de titre supplémentaire.
+    assert "CONCLUSION" in hostile
+    assert len(headings(benign)) == len(headings(hostile))
+
+
+def test_executive_paragraphs_are_single_line() -> None:
+    """Un paragraphe multiligne deviendrait plusieurs lignes Markdown."""
+    paragraphs = reporting.executive_paragraphs(_ctx(title=INJECTION))
+
+    assert paragraphs
+    assert all("\n" not in paragraph for paragraph in paragraphs)
+
+
 def test_a_clean_report_is_not_over_escaped(tmp_path) -> None:
     """L'assainissement ne doit pas polluer un rapport sans charge utile."""
     text = reporting.generate(_ctx(title="Bannière du serveur web divulguée"),
