@@ -19,7 +19,9 @@ import pytest
 pytest.importorskip("fpdf", reason="fpdf2 requis pour générer le PDF")
 pypdf = pytest.importorskip("pypdf", reason="pypdf requis pour lire le PDF")
 
+from core import reporting  # noqa: E402
 from core.context import Context, Finding, Service  # noqa: E402
+from core.reasoning import Evidence, reason  # noqa: E402
 from core.report_pdf import TIMELINE_PDF_LIMIT, generate_pdf  # noqa: E402
 
 HOST = "10.0.0.9"
@@ -86,6 +88,59 @@ def test_pdf_timeline_is_bounded_and_says_so(tmp_path) -> None:
     # La dernière entrée est rendue, la première est hors du PDF (le Markdown la garde).
     assert f"etape {steps - 1}" in text
     assert "etape 0" not in text
+
+
+def test_pdf_renders_the_steps_of_each_attack_path(tmp_path) -> None:
+    """Le Markdown et le HTML détaillent les étapes ; le PDF les omettait."""
+    ctx = _ctx()
+    out = generate_pdf(ctx, tmp_path / "r.pdf")
+    assert out is not None
+
+    rows = reporting.path_rows(ctx)
+    assert rows, "le scénario de test doit produire au moins un chemin"
+    assert rows[0]["steps"]
+
+    text = _pdf_text(out)
+
+    # Étapes numérotées « <chemin>.<étape> » : sans elles, le PDF affirmait une
+    # chaîne d'attaque sans montrer sur quoi elle repose.
+    assert "1.1" in text
+    first_step = rows[0]["steps"][0]["description"]
+    # ``_pdf_text`` retire les accents : on compare une forme normalisée.
+    normalised = "".join(
+        char for char in unicodedata.normalize("NFKD", first_step)
+        if not unicodedata.combining(char)
+    )
+    assert normalised[:20] in text
+
+
+def test_pdf_shows_a_mixed_status_for_merged_ports(tmp_path) -> None:
+    """Une ligne fusionnée doit dire qu'un seul des deux ports est confirmé."""
+    ctx = _ctx()
+    ctx.hosts[HOST].services.append(
+        Service(host=HOST, port=8443, name="https", product="nginx",
+                version="1.18.0", method="probed")
+    )
+    # ``ensure_analysis`` est idempotent : un raisonnement déjà présent est
+    # conservé, donc les statuts posés ici arrivent bien jusqu'au rendu.
+    ctx.reasoning = reason(ctx)
+    grouped: dict[str, list] = {}
+    for hyp in ctx.reasoning.hypotheses:
+        grouped.setdefault(hyp.title, []).append(hyp)
+    title, group = next((t, g) for t, g in grouped.items() if len(g) > 1)
+    assert title
+    # ``status`` est dérivé de la probabilité : on ajoute de vraies preuves à un
+    # port et on retire celles de l'autre, au lieu de fixer un état fictif.
+    group[1].evidence.clear()
+    for _ in range(2):
+        group[0].evidence.append(Evidence(description="preuve de test", strength=1.0))
+    assert group[0].status == "confirmed"
+    assert group[1].status != "confirmed"
+
+    out = generate_pdf(ctx, tmp_path / "r.pdf")
+    assert out is not None
+
+    assert "(1/2 confirmes)" in _pdf_text(out)
 
 
 def test_pdf_states_service_provenance_in_the_summary(tmp_path) -> None:

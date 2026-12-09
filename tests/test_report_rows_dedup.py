@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 from core import reporting
 from core.context import Context, Service
-from core.reasoning import reason
+from core.reasoning import Evidence, reason
 
 HOST = "10.0.0.9"
 
@@ -205,3 +205,61 @@ def test_merged_row_flags_mixed_statuses() -> None:
     assert rows
     assert all("status_mixed" in row for row in rows)
     assert not any(row["status_mixed"] for row in rows)
+
+
+def _mixed_group(ctx: Context) -> str:
+    """Rend hétérogène un groupe de deux ports : un confirmé, l'autre ouvert.
+
+    ``Hypothesis.status`` est une propriété **dérivée de la probabilité** : on ne
+    peut pas la fixer à la main sans créer un état qui n'existerait jamais en
+    mission. On ajoute donc de vraies preuves fortes à l'un et on retire celles de
+    l'autre — exactement ce que produirait un test réussi sur un port et pas sur
+    le second.
+    """
+    grouped: dict[str, list] = {}
+    for hyp in ctx.reasoning.hypotheses:
+        grouped.setdefault(hyp.title, []).append(hyp)
+    title, group = next((t, g) for t, g in grouped.items() if len(g) > 1)
+    group[1].evidence.clear()  # aucune preuve : l'état retombe sur le prior
+    for _ in range(2):         # deux preuves fortes : au-delà du seuil confirmé
+        group[0].evidence.append(Evidence(description="preuve de test", strength=1.0))
+    assert group[0].status == "confirmed", group[0].status
+    # L'état du port sans preuve dépend du prior du gabarit (parfois « supported ») :
+    # on vérifie qu'il n'est pas confirmé, sans supposer lequel des deux il est.
+    assert group[1].status != "confirmed", group[1].status
+    return title
+
+
+def test_mixed_label_names_how_many_are_confirmed() -> None:
+    """« ouverte » seul laisserait croire qu'aucun port n'est confirmé."""
+    ctx = _ctx_with_reasoning()
+    title = _mixed_group(ctx)
+
+    row = next(r for r in reporting.hypothesis_rows(ctx) if r["title"] == title)
+    label = reporting.hypothesis_status_label(row)
+
+    assert row["status_mixed"] is True
+    assert row["status_confirmed"] == 1
+    # ``status`` est l'état le plus faible réellement observé (« ouverte » ou
+    # « appuyée » selon le prior du gabarit) ; l'étiquette y ajoute le compte.
+    assert label.startswith(row["status"] + " ")
+    assert label.endswith("(1/2 confirmés)")
+
+
+def test_mixed_label_fits_the_pdf_column() -> None:
+    """Au-delà de 24 caractères, la cellule PDF serait tronquée."""
+    ctx = _ctx_with_reasoning()
+    title = _mixed_group(ctx)
+
+    row = next(r for r in reporting.hypothesis_rows(ctx) if r["title"] == title)
+
+    assert len(reporting.hypothesis_status_label(row)) <= 24
+
+
+def test_mixed_status_appears_in_the_markdown_table(tmp_path) -> None:
+    ctx = _ctx_with_reasoning()
+    _mixed_group(ctx)
+
+    text = reporting.generate(ctx, tmp_path / "r.md").read_text(encoding="utf-8")
+
+    assert "(1/2 confirmés)" in text

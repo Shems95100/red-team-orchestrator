@@ -60,6 +60,16 @@ def test_nessus_alias_maps_to_import_scan() -> None:
     assert _parse("--import-nessus", "scan.nessus").import_scan == "scan.nessus"
 
 
+def test_library_default_requires_evidence_too() -> None:
+    """Un appelant qui omet l'argument ne doit pas désactiver le contrôle."""
+    modules = build_modules(None, "rapport.md", "quiet", mode="exploit",
+                            allow_exploit=True)
+    policies = [m.exploit_policy for m in modules if getattr(m, "exploit_policy", None)]
+
+    assert policies
+    assert all(policy.require_evidence for policy in policies)
+
+
 # --------------------------------------------------------------------------- #
 # Le contrôle de preuve doit réellement s'appliquer
 # --------------------------------------------------------------------------- #

@@ -137,7 +137,9 @@ def build_modules(
     allow_exploit: bool | None = None,
     dry_run: bool = False,
     exploit_min_severity: str = "low",
-    require_evidence: bool = False,
+    # Défaut aligné sur la CLI et le GUI : un appelant qui oublie ce paramètre
+    # retombe sur le comportement sûr, pas sur l'absence de contrôle.
+    require_evidence: bool = True,
     mode: str | None = None,
     allow_data_access: bool = False,
     allow_service_shutdown: bool = False,

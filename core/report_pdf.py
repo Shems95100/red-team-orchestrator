@@ -30,12 +30,14 @@ from core.reporting import (
     _finding_steps,
     _risk_score,
     _service_provenance,
+    attack_step_parts,
     decision_paragraphs,
     ensure_analysis,
     executive_paragraphs,
     finding_cvss_text,
     footprint_summary,
     hypothesis_rows,
+    hypothesis_status_label,
     hypothesis_target,
     investigation_consequence,
     mitre_rows,
@@ -248,6 +250,15 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
                 f"{index}. {row['name']} - probabilite {row['probability']}%, "
                 f"impact CVSS {row['impact']:.1f}, criticite {row['score']:.1f}/10"
             ))
+            # Les etapes figuraient dans le Markdown et le HTML mais pas dans le
+            # PDF : les quatre formats doivent raconter la meme chose. Meme regle
+            # d'affichage de l'hote que les autres formats.
+            pdf.set_font("Helvetica", "", 8)
+            for step_no, step in enumerate(row["steps"], start=1):
+                text, host = attack_step_parts(step)
+                suffix = f" [{host}]" if host else ""
+                _mc(pdf, 4, _latin1(f"   {index}.{step_no} {text}{suffix}"))
+            pdf.set_font("Helvetica", "", 9)
         pdf.ln(2)
 
     # 3quater. Comment le bot a decide : le recit du raisonnement lui-meme,
@@ -268,15 +279,17 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             # s'affiche « 127.0.0.1 (443/tcp, 8443/tcp) » (29 car.) et était
             # tronquée à 18, donc illisible en PDF alors que le Markdown et le
             # HTML affichaient les ports.
-            _row(pdf, [(48, "Hypothese"), (46, "Cible"), (14, "Prob."),
-                       (26, "Etat"), (14, "CVSS"), (20, "Risque attendu")])
+            # Colonne « Etat » elargie : un groupe heterogene affiche
+            # « ouverte (1/2 confirmee(s)) », qui etait tronque a 20 caracteres.
+            _row(pdf, [(44, "Hypothese"), (46, "Cible"), (14, "Prob."),
+                       (30, "Etat"), (14, "CVSS"), (20, "Risque attendu")])
             pdf.set_font("Helvetica", "", 8)
             for row in hypotheses:
                 _row(pdf, [
-                    (48, _clip(row["title"], 34)),
+                    (44, _clip(row["title"], 31)),
                     (46, _clip(hypothesis_target(row), 30)),
                     (14, f"{row['probability']}%"),
-                    (26, _clip(row["status"], 20)),
+                    (30, _clip(hypothesis_status_label(row), 24)),
                     (14, f"{row['cvss']:.1f}"),
                     (20, f"{row['expected']:.1f}"),
                 ])

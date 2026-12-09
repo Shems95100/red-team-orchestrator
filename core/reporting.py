@@ -418,6 +418,7 @@ def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
     for group in groups.values():
         lead = group[0]  # le plus risqué du groupe : `ordered` est déjà trié
         services = [h.service_key for h in group if h.service_key]
+        confirmed = sum(1 for h in group if h.status == "confirmed")
         rows.append({
             "id": lead.id,
             "id_count": len(group),
@@ -429,6 +430,7 @@ def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
             # Un groupe hétérogène ne doit pas hériter du meilleur état.
             "status": hypothesis_status(group),
             "status_mixed": len({h.status for h in group}) > 1,
+            "status_confirmed": confirmed,
             "cvss": lead.cvss,
             "expected": lead.expected_risk(),
             "evidence": [e.description for e in lead.evidence],
@@ -474,6 +476,26 @@ def attack_step_parts(step: dict[str, Any]) -> tuple[str, str]:
     if not host or host in description:
         return description, ""
     return description, host
+
+
+def hypothesis_status_label(row: dict[str, Any]) -> str:
+    """État affiché pour une ligne d'hypothèse, hétérogénéité comprise.
+
+    La ligne affiche l'état **le moins avancé** du groupe ; sans mention
+    supplémentaire, un lecteur ne peut pas savoir qu'un des services a malgré
+    tout été confirmé. On ajoute donc le compte de confirmations, mais seulement
+    quand les états divergent — sinon la cellule resterait bruitée.
+    """
+    status = str(row.get("status", ""))
+    if not row.get("status_mixed"):
+        return status
+    confirmed = int(row.get("status_confirmed", 0) or 0)
+    total = int(row.get("id_count", 1) or 1)
+    if confirmed:
+        # « confirmés » s'accorde avec les services du groupe ; la forme courte
+        # doit tenir dans la colonne PDF (24 caractères utiles).
+        return f"{status} ({confirmed}/{total} confirmés)"
+    return f"{status} (états mixtes)"
 
 
 def hypothesis_status(group: list[Any]) -> str:
@@ -778,7 +800,8 @@ def _decision_section(ctx: Context) -> list[str]:
         for row in hypotheses:
             lines.append(
                 f"| {row['title']} | `{hypothesis_target(row)}` | {row['probability']}% | "
-                f"{row['status']} | {row['cvss']:.1f} | {row['expected']:.1f} |"
+                f"{hypothesis_status_label(row)} | {row['cvss']:.1f} | "
+                f"{row['expected']:.1f} |"
             )
         lines.append("")
 
@@ -1154,6 +1177,7 @@ __all__ = [
     "generate_json",
     "hypothesis_rows",
     "hypothesis_status",
+    "hypothesis_status_label",
     "hypothesis_target",
     "investigation_consequence",
     "mitre_rows",
