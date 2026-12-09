@@ -36,6 +36,7 @@ from core.reporting import (
     finding_cvss_text,
     footprint_summary,
     hypothesis_rows,
+    hypothesis_target,
     investigation_consequence,
     mitre_rows,
     path_rows,
@@ -263,17 +264,21 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             pdf.ln(1)
         if hypotheses:
             pdf.set_font("Helvetica", "B", 8)
-            _row(pdf, [(58, "Hypothese"), (30, "Cible"), (16, "Prob."),
-                       (28, "Etat"), (16, "CVSS"), (22, "Risque attendu")])
+            # Colonne « Cible » élargie : une hypothèse portée par deux ports
+            # s'affiche « 127.0.0.1 (443/tcp, 8443/tcp) » (29 car.) et était
+            # tronquée à 18, donc illisible en PDF alors que le Markdown et le
+            # HTML affichaient les ports.
+            _row(pdf, [(48, "Hypothese"), (46, "Cible"), (14, "Prob."),
+                       (26, "Etat"), (14, "CVSS"), (20, "Risque attendu")])
             pdf.set_font("Helvetica", "", 8)
             for row in hypotheses:
                 _row(pdf, [
-                    (58, _clip(row["title"], 40)),
-                    (30, _clip(row["host"], 18)),
-                    (16, f"{row['probability']}%"),
-                    (28, _clip(row["status"], 20)),
-                    (16, f"{row['cvss']:.1f}"),
-                    (22, f"{row['expected']:.1f}"),
+                    (48, _clip(row["title"], 34)),
+                    (46, _clip(hypothesis_target(row), 30)),
+                    (14, f"{row['probability']}%"),
+                    (26, _clip(row["status"], 20)),
+                    (14, f"{row['cvss']:.1f}"),
+                    (20, f"{row['expected']:.1f}"),
                 ])
             pdf.ln(2)
         plan = plan_rows(ctx)

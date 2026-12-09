@@ -34,6 +34,7 @@ from core.reporting import (
     executive_paragraphs,
     finding_cvss_text,
     hypothesis_rows,
+    hypothesis_target,
     investigation_consequence,
     path_rows,
     remediation_rows,
@@ -235,7 +236,8 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
             h.append("<table><tr><th>Hypothèse</th><th>Cible</th><th>Probabilité</th>"
                      "<th>État</th><th>CVSS</th><th>Risque attendu</th></tr>")
             for row in hypotheses:
-                h.append(f"<tr><td>{escape(row['title'])}</td><td><code>{escape(row['host'])}</code></td>"
+                h.append(f"<tr><td>{escape(row['title'])}</td>"
+                         f"<td><code>{escape(hypothesis_target(row))}</code></td>"
                          f"<td>{row['probability']}%</td><td>{escape(row['status'])}</td>"
                          f"<td>{row['cvss']:.1f}</td><td>{row['expected']:.1f}</td></tr>")
             h.append("</table>")

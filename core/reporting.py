@@ -356,11 +356,18 @@ def risk_rows(ctx: Context) -> list[dict[str, Any]]:
 
 
 def path_rows(ctx: Context) -> list[dict[str, Any]]:
-    """Chemins d'attaque déduits, du plus critique au moins critique."""
+    """Chemins d'attaque déduits, du plus critique au moins critique.
+
+    Trois chemins distincts portaient le même nom (« Compromission de X ») quand
+    une même cible offrait plusieurs vecteurs : dans le tableau de synthèse, le
+    lecteur ne pouvait pas les distinguer et croyait à une répétition. On suffixe
+    donc par le vecteur d'entrée — uniquement quand le nom est ambigu, pour ne pas
+    alourdir le cas courant.
+    """
     result = getattr(ctx, "reasoning", None)
     if not isinstance(result, ReasoningResult):
         return []
-    return [
+    rows = [
         {
             "name": path.name,
             "score": path.score,
@@ -379,6 +386,18 @@ def path_rows(ctx: Context) -> list[dict[str, Any]]:
         }
         for path in result.paths
     ]
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["name"]] = counts.get(row["name"], 0) + 1
+    for row in rows:
+        if counts[row["name"]] < 2 or not row["steps"]:
+            continue
+        # Le vecteur d'entrée est la dernière étape ; on retire le « sur <hôte> »
+        # final, déjà présent dans le nom du chemin.
+        entry = row["steps"][-1]["description"].split(" sur ")[0].strip()
+        if entry:
+            row["name"] = f"{row['name']} via {entry}"
+    return rows
 
 
 def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
@@ -387,21 +406,56 @@ def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
     if not isinstance(result, ReasoningResult):
         return []
     ordered = sorted(result.hypotheses, key=lambda h: h.expected_risk(), reverse=True)
+    # Les hypothèses sont instanciées **par service** : deux ports portant la même
+    # faiblesse produisaient deux lignes identiques dans le tableau (même titre,
+    # même hôte, même probabilité), puisque la colonne « Cible » n'affiche que
+    # l'hôte. On regroupe par (hôte, titre) et on liste les services concernés.
+    groups: dict[tuple[str, str], list[Any]] = {}
+    for hyp in ordered:
+        groups.setdefault((hyp.host, hyp.title), []).append(hyp)
+
     rows: list[dict[str, Any]] = []
-    for hyp in ordered[:limit]:
+    for group in groups.values():
+        lead = group[0]  # le plus risqué du groupe : `ordered` est déjà trié
+        services = [h.service_key for h in group if h.service_key]
         rows.append({
-            "id": hyp.id,
-            "title": hyp.title,
-            "host": hyp.host,
-            "service": hyp.service_key,
-            "probability": round(hyp.probability * 100),
-            "status": STATUS_LABEL.get(hyp.status, hyp.status),
-            "cvss": hyp.cvss,
-            "expected": hyp.expected_risk(),
-            "evidence": [e.description for e in hyp.evidence],
-            "check": hyp.template.check,
+            "id": lead.id,
+            "id_count": len(group),
+            "title": lead.title,
+            "host": lead.host,
+            "service": ", ".join(dict.fromkeys(services)) or lead.service_key,
+            "services_count": len(set(services)),
+            "probability": round(lead.probability * 100),
+            "status": STATUS_LABEL.get(lead.status, lead.status),
+            "cvss": lead.cvss,
+            "expected": lead.expected_risk(),
+            "evidence": [e.description for e in lead.evidence],
+            "check": lead.template.check,
         })
-    return rows
+    rows.sort(key=lambda row: row["expected"], reverse=True)
+    return rows[:limit]
+
+
+def hypothesis_target(row: dict[str, Any]) -> str:
+    """Cible d'une hypothèse, avec les services couverts quand il y en a plusieurs.
+
+    Le tableau n'affiche que l'hôte ; une hypothèse issue de deux ports (443 et
+    8443, par exemple) apparaîtrait donc comme une ligne isolée sans qu'on sache
+    ce qu'elle couvre. Les quatre formats partagent cette cellule.
+    """
+    host = str(row.get("host", ""))
+    service = str(row.get("service") or "")
+    if row.get("services_count", 1) <= 1 or not service:
+        return host
+    # ``service_key`` vaut « hôte:port/proto » : l'hôte est déjà affiché à côté,
+    # donc on ne garde que les ports (« 127.0.0.1:443/tcp » -> « 443/tcp »).
+    prefix = f"{host}:"
+    ports = [
+        part.strip().removeprefix(prefix)
+        for part in service.split(",")
+        if part.strip()
+    ]
+    return f"{host} ({', '.join(ports)})" if ports else host
 
 
 def plan_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
@@ -688,7 +742,7 @@ def _decision_section(ctx: Context) -> list[str]:
         lines.append("|---|---|---:|---|---:|---:|")
         for row in hypotheses:
             lines.append(
-                f"| {row['title']} | `{row['host']}` | {row['probability']}% | "
+                f"| {row['title']} | `{hypothesis_target(row)}` | {row['probability']}% | "
                 f"{row['status']} | {row['cvss']:.1f} | {row['expected']:.1f} |"
             )
         lines.append("")
@@ -1063,6 +1117,7 @@ __all__ = [
     "generate",
     "generate_json",
     "hypothesis_rows",
+    "hypothesis_target",
     "investigation_consequence",
     "mitre_rows",
     "path_rows",

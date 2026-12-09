@@ -761,9 +761,18 @@ def _narrative(ctx: Context, hypotheses: Sequence[Hypothesis], paths: Sequence[A
 
     if paths:
         best = paths[0]
+        # Les chemins sont classés par criticité (probabilité × impact), pas par
+        # longueur : dire « le plus court » annonçait un critère de tri faux.
+        start, end = best.steps[0].host, best.steps[-1].host
+        # Sur une cible unique, « relie X à X » se lit comme une erreur : c'est
+        # pourtant le cas normal d'une compromission latérale sur le même hôte.
+        where = (
+            f"tient en {len(best.steps)} étape(s) sur {start}"
+            if start == end
+            else f"relie {start} à {end} en {len(best.steps)} étape(s)"
+        )
         lines.append(
-            f"Le chemin d'attaque le plus court relie {best.steps[0].host} à "
-            f"{best.steps[-1].host} en {len(best.steps)} étape(s) "
+            f"Le chemin d'attaque le plus critique (probabilité × impact) {where} "
             f"(probabilité {best.probability:.0%}, impact CVSS {best.impact:.1f}). "
             "Il n'est pas exploité automatiquement : il est proposé à l'opérateur."
         )
