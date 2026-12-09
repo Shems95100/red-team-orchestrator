@@ -158,7 +158,13 @@ def build_modules(
         or allow_service_shutdown
         or allow_web_shutdown
     )
-    resolved_require_evidence = require_evidence and not resolved_allow
+    # L'exigence de preuve ne doit pas être annulée par l'autorisation
+    # d'exploitation. La forme précédente (« require_evidence and not
+    # resolved_allow ») rendait le contrôle inatteignable : soit l'exploitation
+    # était autorisée et la preuve n'était plus exigée, soit elle ne l'était pas
+    # et `can_exploit` sortait immédiatement. Vérifié : les 7 modules recevaient
+    # require_evidence=False même avec l'option à True.
+    resolved_require_evidence = require_evidence
     policy = ExploitPolicy(
         min_severity=exploit_min_severity,
         require_evidence=resolved_require_evidence,
@@ -286,9 +292,13 @@ def _hardening_console() -> None:
             continue
 
 
-def main() -> None:
-    _hardening_console()
-    print(BANNER)
+def build_parser() -> argparse.ArgumentParser:
+    """Construit le parseur de la ligne de commande.
+
+    Extrait de :func:`main` pour être testable sans lancer de mission : les
+    valeurs par défaut de sécurité (exigence de preuve, aucune autorisation
+    d'exploitation implicite) doivent être vérifiables par un test.
+    """
     p = argparse.ArgumentParser(description="Red Team Orchestrator (usage autorisé uniquement)")
     p.add_argument("--scope", required=True, help="Fichier YAML du périmètre autorisé")
     p.add_argument("--targets", nargs="*", default=[], help="Cibles (IP ou hôtes)")
@@ -334,12 +344,22 @@ def main() -> None:
                    help="Autorise explicitement l'arrêt ou la désactivation d'un service web dans le lab, après preuve explicite.")
     p.add_argument("--exploit-min-severity", choices=["low", "medium", "high", "critical"], default=None,
                    help="Seuil minimum de gravité requis avant qu'un PoC soit autorisé.")
-    p.add_argument("--require-evidence", action=argparse.BooleanOptionalAction, default=False,
-                   help="Exige au moins un élément de preuve (CVE, détail, preuve de reproduction) avant exploitation.")
+    # Défaut True, comme dans le GUI : une exploitation sans preuve doit être un
+    # choix explicite (--no-require-evidence), pas le comportement par défaut.
+    p.add_argument("--require-evidence", action=argparse.BooleanOptionalAction, default=True,
+                   help="Exige au moins un élément de preuve (CVE, détail, preuve de reproduction) "
+                        "avant exploitation. Activé par défaut ; --no-require-evidence pour déroger.")
     p.add_argument("--dry-run", action="store_true",
                    help="Vérifie les pré-conditions sans lancer les PoC d'exploitation.")
     p.add_argument("--verbose", action="store_true", help="Logs détaillés (horodatage + niveau)")
     p.add_argument("--log-file", default=None, help="Écrire aussi les logs dans ce fichier")
+    return p
+
+
+def main() -> None:
+    _hardening_console()
+    print(BANNER)
+    p = build_parser()
     args = p.parse_args()
 
     # 1) Configuration centralisée (défauts → rto.yaml → variables RTO_* → CLI).
@@ -390,6 +410,12 @@ def main() -> None:
         log.warning("[!] Modules d'exploitation désactivés par défaut. Ajoute --allow-exploit, --allow-data-access, --allow-service-stop ou --allow-web-disable pour les activer.")
     else:
         log.warning("[!] Modules d'exploitation autorisés : exécution de PoC contrôlée uniquement dans le périmètre.")
+    if not args.require_evidence:
+        # Ne jamais dégrader silencieusement : le briefing l'affiche, le log le dit.
+        log.warning(
+            "[!] Exigence de preuve désactivée : un PoC peut être tenté sans preuve "
+            "préalable (--no-require-evidence, --auto ou --demo)."
+        )
     log.warning(
         "[!] Mode mission : %s | min=%s | preuve=%s | data=%s | service_stop=%s | web_stop=%s",
         args.mode,
