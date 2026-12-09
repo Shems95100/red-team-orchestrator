@@ -76,6 +76,7 @@ flowchart TD
     REP --> DEDUP[core/dedup.py<br/>fusion par cause racine]
     REP --> SCORE[core/scoring.py<br/>risque par cible]
     REP --> REM[core/remediation.py<br/>P1-P4 · CIS/ANSSI]
+    REP --> DET[core/detection.py<br/>règles Sigma<br/>ATT&CK · D3FEND]
     REP --> RED[core/redact.py<br/>masquage des secrets]
     E --> NET[core/net.py<br/>client HTTP durci<br/>timeouts · retries · périmètre]
     V --> NET
@@ -239,7 +240,7 @@ preuves HTTP capturées dans `reports/evidence/`.
 | `--exploit-min-severity` | Seuil de gravité minimal avant PoC. |
 | `--dry-run` | Vérifie les préconditions sans lancer les PoC. |
 | `--report-dir` | Dossier des rapports (défaut `reports/`) et des preuves. |
-| `--report chemin.md` | Nom et dossier explicites du rapport ; les formats JSON/HTML/PDF suivent. |
+| `--report chemin.md` | Nom et dossier explicites du rapport ; les formats JSON/HTML/PDF et le fichier Sigma `-detection.yml` suivent. |
 | `--import-scan` | Repartir d'un export scanner (Nessus v2 ou OpenVAS) au lieu de rescanner. |
 | `RTO_MAX_PARALLEL_HOSTS` | Hôtes scannés simultanément (défaut 4, `1` = séquentiel). |
 
@@ -334,13 +335,21 @@ quatre hôtes à 0,12 s s'écoulent en ~0,12 s au lieu de ~0,48 s.
 
 Le rapport s'ouvre sur le **score de risque par cible**, puis un **résumé
 exécutif**, puis les constats triés par gravité, les chemins d'attaque déduits,
-le raisonnement du bot et le plan de remédiation.
+le raisonnement du bot et le plan de remédiation. Il se termine par les **règles
+de détection** : ce qu'un SOC devrait voir si l'attaque recommençait.
 
 Les quatre formats (Markdown, JSON, HTML, PDF) partagent les mêmes fonctions de
 présentation : un chiffre ne peut pas diverger d'un format à l'autre. Le PDF ne
 reconstruit rien à partir du Markdown, il est rendu depuis les mêmes vues — et un
 test relit le PDF produit (`pypdf`) pour vérifier qu'aucune section ne manque,
 car c'est le document remis au client.
+
+À côté de ces quatre fichiers, chaque mission écrit un `-detection.yml` : des
+règles **Sigma** prêtes à déposer dans un SIEM, une par famille de constat,
+chacune avec sa technique ATT&CK, ses contre-mesures MITRE D3FEND, ses faux
+positifs attendus et son **angle mort**. Le rapport les résume ; l'identifiant
+de chaque règle est déterministe (UUID v5), donc un même constat redonne le même
+identifiant d'un audit à l'autre et le versionnement côté SIEM reste lisible.
 
 ```markdown
 ## Score de risque par cible
@@ -398,12 +407,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 611 tests, aucun accès réseau
+python -m pytest -q                     # 642 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **611 tests** passent en moins de 9 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **642 tests** passent en moins de 9 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -601,5 +610,5 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
 - [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)
 - [x] Exécution parallèle bornée multi-cibles (ordre d'application stable, `ghost` séquentiel)
+- [x] Règles de détection Sigma exportées avec technique ATT&CK, contre-mesures MITRE D3FEND, faux positifs et angle mort
 - [ ] Tableau de bord web (FastAPI + HTMX)
-- [ ] Signatures de détection (mapping MITRE D3FEND côté Blue Team)

@@ -32,6 +32,8 @@ from typing import Any
 from core.attack import describe
 from core.context import Context, Finding, Service
 from core.dedup import dedupe
+from core.detection import DetectionPlan, sigma_yaml
+from core.detection import build as build_detection
 from core.reasoning import ReasoningResult, reason
 from core.redact import redact_finding_fields, redact_text
 from core.remediation import RemediationPlan
@@ -119,6 +121,13 @@ def ensure_analysis(ctx: Context, scope: Scope | None = None) -> None:
         except Exception as exc:
             ctx.log("report", f"Plan de remédiation indisponible : {exc!r}")
             ctx.remediation = None
+
+    if getattr(ctx, "detection", None) is None:
+        try:
+            ctx.detection = build_detection(ctx)
+        except Exception as exc:
+            ctx.log("report", f"Règles de détection indisponibles : {exc!r}")
+            ctx.detection = None
 
 
 # --------------------------------------------------------------------------- #
@@ -600,6 +609,32 @@ def remediation_rows(ctx: Context) -> list[dict[str, Any]]:
     ]
 
 
+def detection_rows(ctx: Context) -> list[dict[str, Any]]:
+    """Règles de détection retenues : une seule vue pour les quatre formats."""
+    plan = getattr(ctx, "detection", None)
+    if not isinstance(plan, DetectionPlan):
+        return []
+    return [
+        {
+            "key": entry.key,
+            "sigma_id": entry.sigma_id,
+            "title": entry.rule.title,
+            "severity": entry.severity,
+            "severity_label": SEV_LABEL.get(entry.severity, entry.severity.upper()),
+            "level": entry.rule.level,
+            "techniques": [describe(t) if t else "" for t in entry.rule.techniques],
+            "d3fend": list(entry.rule.d3fend),
+            "sources": list(entry.rule.sources),
+            "signal": entry.rule.signal,
+            "false_positives": entry.rule.false_positives,
+            "blind_spot": entry.rule.blind_spot,
+            "targets": sorted(set(entry.targets)),
+            "findings_count": len(set(entry.findings)),
+        }
+        for entry in plan.entries
+    ]
+
+
 def severity_counts(ctx: Context) -> dict[str, int]:
     """Nombre de constats par sévérité (une seule source pour les quatre formats)."""
     return _severity_counts(ctx)
@@ -902,6 +937,50 @@ def _remediation_section(ctx: Context) -> list[str]:
     return lines
 
 
+def _detection_section(ctx: Context) -> list[str]:
+    """Section « détection » : ce que le SOC devrait voir si l'attaque recommence."""
+    rows = detection_rows(ctx)
+    plan = getattr(ctx, "detection", None)
+    lines = ["## 5ter. Détection & supervision (Blue Team)", ""]
+    if not rows or not isinstance(plan, DetectionPlan):
+        lines.append("Aucun constat de gravité suffisante ne justifie une règle de détection.")
+        lines.append("")
+        return lines
+
+    lines.append(
+        "Chaque constat de gravité suffisante est traduit en règle de détection "
+        "exportable (Sigma), avec la technique MITRE ATT&CK correspondante et les "
+        "contre-mesures MITRE D3FEND. Le fichier `-detection.yml` livré avec ce "
+        "rapport contient les règles prêtes à être testées en mode observation."
+    )
+    lines.append("")
+    for bullet in plan.executive:
+        lines.append(f"- {md_text(bullet)}")
+    lines.append("")
+    lines.append("| Règle | Gravité | Technique | D3FEND | Télémétrie | Cibles |")
+    lines.append("|---|---|---|---|---|---|")
+    for row in rows:
+        techniques = " ; ".join(t for t in row["techniques"] if t) or "— (sans mappage offensif)"
+        d3fend = ", ".join(row["d3fend"]) or "—"
+        sources = "<br>".join(md_text(s) for s in row["sources"]) or "—"
+        targets = ", ".join(f"`{md_text(t)}`" for t in row["targets"]) or "—"
+        lines.append(
+            f"| **{md_text(row['title'])}**<br>alerte {md_text(row['level'])} | "
+            f"{md_text(row['severity_label'])} | {md_text(techniques)} | "
+            f"{md_text(d3fend)} | {sources} | {targets} |"
+        )
+    lines.append("")
+
+    for row in rows:
+        lines.append(f"### {md_text(row['title'])}")
+        lines.append("")
+        lines.append(f"- **Signal** : {md_text(row['signal'])}")
+        lines.append(f"- **Faux positifs attendus** : {md_text(row['false_positives'])}")
+        lines.append(f"- **Angle mort** : {md_text(row['blind_spot'])}")
+        lines.append("")
+    return lines
+
+
 def _evidence_annex(ctx: Context) -> list[str]:
     """Annexe : ce qui est prouvé, ce qui reste à vérifier, avec quelle limite."""
     lines = ["## 7. Annexe — preuves, confiance et limites", ""]
@@ -1138,6 +1217,9 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
             lines.append(f"- {consequence}")
         lines.append("")
 
+    # §5ter — Détection : comment voir l'attaque se reproduire.
+    lines += _detection_section(ctx)
+
     # §6 — Carte de furtivité / OPSEC
     lines += _footprint_section(ctx, stealth_name)
 
@@ -1189,6 +1271,11 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
             for f in ctx.findings
         ],
         "remediation": plan.as_dict() if isinstance(plan, RemediationPlan) else None,
+        "detection": (
+            getattr(ctx, "detection", None).as_dict()
+            if isinstance(getattr(ctx, "detection", None), DetectionPlan)
+            else None
+        ),
         "reasoning": reasoning.as_dict() if isinstance(reasoning, ReasoningResult) else None,
         "attack_paths": path_rows(ctx),
         "collection_limitations": list(ctx.limitations),
@@ -1196,6 +1283,23 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
         "investigation": getattr(ctx, "investigation", None),
     }
     out.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def generate_detection_rules(ctx: Context, out_path: str | Path,
+                             scope: Scope | None = None) -> Path:
+    """Écrit les règles Sigma de la mission dans un fichier YAML multi-documents.
+
+    Le fichier est produit même sans règle : un commentaire explique alors
+    pourquoi la section est vide, ce qui évite de laisser croire à un oubli.
+    """
+    ensure_analysis(ctx, scope)
+    plan = getattr(ctx, "detection", None)
+    out = Path(out_path)
+    out.write_text(
+        sigma_yaml(plan if isinstance(plan, DetectionPlan) else DetectionPlan()),
+        encoding="utf-8",
+    )
     return out
 
 
@@ -1223,11 +1327,13 @@ __all__ = [
     "STOP_REASON_LABEL",
     "attack_step_parts",
     "decision_paragraphs",
+    "detection_rows",
     "ensure_analysis",
     "executive_paragraphs",
     "finding_cvss_text",
     "footprint_summary",
     "generate",
+    "generate_detection_rules",
     "generate_json",
     "hypothesis_rows",
     "hypothesis_status",

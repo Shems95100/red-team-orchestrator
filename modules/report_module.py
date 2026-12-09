@@ -6,6 +6,7 @@ report_module.py — Branche le reporting dans le système de phases.
   - JSON (rapport.json)     : machine-lisible, pour chaîner avec d'autres outils
   - HTML (rapport.html)     : stylé, imprimable en PDF depuis le navigateur
   - PDF (rapport.pdf)       : livrable à rendre (si fpdf2 installé)
+  - YAML (rapport-detection.yml) : règles Sigma dérivées des constats
 """
 
 from __future__ import annotations
@@ -46,3 +47,11 @@ class ReportModule(Module):
             ctx.log(self.name, f"Rapport PDF : {stem}.pdf")
         else:
             ctx.log(self.name, "fpdf2 non installé → PDF ignoré (imprime le .html en PDF, ou: pip install fpdf2)")
+
+        # Règles de détection : un fichier à part, déposable tel quel dans un SIEM.
+        rules = reporting.generate_detection_rules(
+            ctx, stem + "-detection.yml", scope=scope
+        )
+        plan = getattr(ctx, "detection", None)
+        count = len(getattr(plan, "entries", []) or [])
+        ctx.log(self.name, f"Règles de détection Sigma : {rules} ({count} règle(s))")

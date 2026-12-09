@@ -31,6 +31,7 @@ from core.reporting import (
     _risk_score,
     attack_step_parts,
     decision_paragraphs,
+    detection_rows,
     ensure_analysis,
     executive_paragraphs,
     finding_cvss_text,
@@ -301,6 +302,41 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
                 f"<td>{escape(row['verification'])}</td></tr>"
             )
         h.append("</table>")
+
+    # --- Détection (Blue Team) ---------------------------------------------- #
+    h.append("<h2>Détection &amp; supervision (Blue Team)</h2>")
+    rules = detection_rows(ctx)
+    if not rules:
+        h.append("<p class='muted'>Aucun constat de gravité suffisante ne justifie "
+                 "une règle de détection.</p>")
+    else:
+        h.append("<p>Chaque constat de gravité suffisante est traduit en règle Sigma "
+                 "exportable, avec la technique MITRE ATT&amp;CK et les contre-mesures "
+                 "MITRE D3FEND. Les règles sont livrées dans le fichier "
+                 "<code>-detection.yml</code> : à tester en mode observation avant "
+                 "d'alerter.</p>")
+        h.append("<table><tr><th>Règle</th><th>Gravité</th><th>Technique</th>"
+                 "<th>D3FEND</th><th>Télémétrie</th><th>Cibles</th></tr>")
+        for row in rules:
+            techniques = "; ".join(t for t in row["techniques"] if t) or "— (sans mappage offensif)"
+            d3fend = ", ".join(row["d3fend"]) or "—"
+            sources = "<br>".join(escape(s) for s in row["sources"]) or "—"
+            targets = ", ".join(escape(t) for t in row["targets"]) or "—"
+            h.append(
+                f"<tr><td><b>{escape(row['title'])}</b><br><span class='muted'>"
+                f"alerte {escape(row['level'])} · {row['findings_count']} constat(s)"
+                f"</span></td><td>{escape(row['severity_label'])}</td>"
+                f"<td>{escape(techniques)}</td><td>{escape(d3fend)}</td>"
+                f"<td>{sources}</td><td>{targets}</td></tr>"
+            )
+        h.append("</table>")
+        for row in rules:
+            h.append(
+                f"<p class='muted'><b>{escape(row['title'])}</b><br>"
+                f"Signal : {escape(row['signal'])}<br>"
+                f"Faux positifs : {escape(row['false_positives'])}<br>"
+                f"<b>Angle mort : {escape(row['blind_spot'])}</b></p>"
+            )
 
     # --- Timeline ----------------------------------------------------------- #
     h.append("<h2>Déroulé de la mission</h2><pre>")

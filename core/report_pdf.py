@@ -32,6 +32,7 @@ from core.reporting import (
     _service_provenance,
     attack_step_parts,
     decision_paragraphs,
+    detection_rows,
     ensure_analysis,
     executive_paragraphs,
     finding_cvss_text,
@@ -371,6 +372,25 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             _mc(pdf, 5, _latin1(f"  Action: {row['action']}"))
             _mc(pdf, 5, _latin1(f"  Verification: {row['verification']}  |  Referentiels: {controls}"))
         pdf.ln(1)
+
+    # Detection & supervision (Blue Team) : mêmes vues que le Markdown.
+    _h2(pdf, "Detection & supervision (Blue Team)")
+    detection = detection_rows(ctx)
+    if not detection:
+        pdf.set_font("Helvetica", "", 10)
+        _mc(pdf, 5, _latin1(
+            "Aucun constat de gravite suffisante ne justifie une regle de detection."))
+    for row in detection:
+        techniques = " ; ".join(t for t in row["techniques"] if t) or "sans mappage offensif"
+        d3fend = ", ".join(row["d3fend"]) or "-"
+        sources = "; ".join(row["sources"]) or "-"
+        pdf.set_font("Helvetica", "B", 9)
+        _mc(pdf, 5, _latin1(f"- {row['title']} [{row['severity_label']}]"))
+        pdf.set_font("Helvetica", "", 9)
+        _mc(pdf, 4, _latin1(f"  Alerte {row['level']}  |  Technique: {techniques}  |  D3FEND: {d3fend}"))
+        _mc(pdf, 4, _latin1(f"  Telemetrie requise: {sources}"))
+        _mc(pdf, 4, _latin1(f"  Angle mort: {row['blind_spot']}"))
+    pdf.ln(1)
 
     # 6. Empreinte & furtivite (OPSEC) : meme vue que le Markdown.
     footprint = footprint_summary(ctx, stealth_name)
