@@ -30,6 +30,7 @@ from core.reporting import (
     _finding_steps,
     _risk_score,
     attack_step_parts,
+    calibration_paragraphs,
     decision_paragraphs,
     detection_rows,
     ensure_analysis,
@@ -237,6 +238,12 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
         h.append("<h2>Comment le bot a décidé</h2><div class='summary-box'>")
         for paragraph in narrative:
             h.append(f"<p>{escape(paragraph)}</p>")
+        calibration = calibration_paragraphs(ctx)
+        if calibration:
+            h.append("<p><b>Calibration des probabilités annoncées</b></p><ul>")
+            for line in calibration:
+                h.append(f"<li>{escape(line)}</li>")
+            h.append("</ul>")
         h.append("</div>")
         if hypotheses:
             h.append("<table><tr><th>Hypothèse</th><th>Cible</th><th>Probabilité</th>"

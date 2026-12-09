@@ -77,6 +77,7 @@ flowchart TD
     REP --> SCORE[core/scoring.py<br/>risque par cible]
     REP --> REM[core/remediation.py<br/>P1-P4 · CIS/ANSSI]
     REP --> DET[core/detection.py<br/>règles Sigma<br/>ATT&CK · D3FEND]
+    REP --> CAL[core/calibration.py<br/>fiabilité des<br/>probabilités annoncées]
     REP --> RED[core/redact.py<br/>masquage des secrets]
     E --> NET[core/net.py<br/>client HTTP durci<br/>timeouts · retries · périmètre]
     V --> NET
@@ -344,6 +345,12 @@ reconstruit rien à partir du Markdown, il est rendu depuis les mêmes vues — 
 test relit le PDF produit (`pypdf`) pour vérifier qu'aucune section ne manque,
 car c'est le document remis au client.
 
+Le rapport contient aussi une **calibration** : la probabilité annoncée avant
+tout test est confrontée à ce que la mission a réellement conclu, bande par
+bande. Un outil qui annonce 90 % et se confirme une fois sur deux doit le dire
+noir sur blanc — et sous huit hypothèses tranchées, le module refuse de conclure
+plutôt que d'afficher un chiffre flatteur.
+
 À côté de ces quatre fichiers, chaque mission écrit un `-detection.yml` : des
 règles **Sigma** prêtes à déposer dans un SIEM, une par famille de constat,
 chacune avec sa technique ATT&CK, ses contre-mesures MITRE D3FEND, ses faux
@@ -407,12 +414,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 642 tests, aucun accès réseau
+python -m pytest -q                     # 660 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **642 tests** passent en moins de 9 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **660 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -611,4 +618,5 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)
 - [x] Exécution parallèle bornée multi-cibles (ordre d'application stable, `ghost` séquentiel)
 - [x] Règles de détection Sigma exportées avec technique ATT&CK, contre-mesures MITRE D3FEND, faux positifs et angle mort
+- [x] Calibration des probabilités annoncées (Brier, ECE, intervalle de Wilson, refus de conclure sur petit échantillon)
 - [ ] Tableau de bord web (FastAPI + HTMX)

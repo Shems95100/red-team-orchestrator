@@ -31,6 +31,7 @@ from core.reporting import (
     _risk_score,
     _service_provenance,
     attack_step_parts,
+    calibration_paragraphs,
     decision_paragraphs,
     detection_rows,
     ensure_analysis,
@@ -273,6 +274,14 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
         pdf.set_font("Helvetica", "", 10)
         for paragraph in decision:
             _mc(pdf, 5, _latin1(paragraph))
+            pdf.ln(1)
+        calibration = calibration_paragraphs(ctx)
+        if calibration:
+            pdf.set_font("Helvetica", "B", 9)
+            _mc(pdf, 5, _latin1("Calibration des probabilites annoncees"))
+            pdf.set_font("Helvetica", "", 9)
+            for line in calibration:
+                _mc(pdf, 4, _latin1(f"- {line}"))
             pdf.ln(1)
         if hypotheses:
             pdf.set_font("Helvetica", "B", 8)

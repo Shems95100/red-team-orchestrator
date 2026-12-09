@@ -93,11 +93,12 @@ class Host:
 class Context:
     """État global transmis à toutes les phases.
 
-    Les attributs ``reasoning``, ``risk``, ``remediation``, ``detection`` et
-    ``investigation`` sont des objets produits en aval (raisonneur, scoring,
-    plan Blue Team, règles de détection). Ils sont typés ``Any`` pour éviter un
-    import circulaire entre ``core.context`` et les modules qui les construisent :
-    le contexte est un *porteur d'état*, pas le propriétaire de la logique.
+    Les attributs ``reasoning``, ``risk``, ``remediation``, ``detection``,
+    ``calibration`` et ``investigation`` sont des objets produits en aval
+    (raisonneur, scoring, plan Blue Team, règles de détection, fiabilité des
+    probabilités). Ils sont typés ``Any`` pour éviter un import circulaire entre
+    ``core.context`` et les modules qui les construisent : le contexte est un
+    *porteur d'état*, pas le propriétaire de la logique.
     """
 
     hosts: dict[str, Host] = field(default_factory=dict)
@@ -112,6 +113,8 @@ class Context:
     remediation: Any = None
     #: Règles de détection (Sigma / ATT&CK / D3FEND) — voir core.detection.
     detection: Any = None
+    #: Calibration des probabilités annoncées — voir core.calibration.
+    calibration: Any = None
     #: Rapport d'investigation (compatibilité historique).
     investigation: Any = None
     #: Sessions web authentifiées obtenues pendant la mission, indexées par

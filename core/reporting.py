@@ -15,6 +15,10 @@ Depuis la v2, le rapport n'est plus une simple liste de constats :
   (« comment le bot a décidé »), pour que chaque conclusion soit défendable ;
 * il propose un **plan de remédiation** priorisé P1→P4 avec SLA, référentiels
   CIS/ANSSI et procédure de vérification ;
+* il livre des **règles de détection** Sigma (ATT&CK / D3FEND) exportées à part,
+  avec leurs faux positifs et leur angle mort ;
+* il **calibre ses propres probabilités** (score de Brier, ECE, intervalle de
+  Wilson) au lieu de les afficher sans contrôle ;
 * il **masque les identifiants** dans tous les formats de sortie.
 
 Le Markdown, le JSON, le HTML et le PDF partagent les mêmes fonctions de
@@ -30,6 +34,9 @@ from pathlib import Path
 from typing import Any
 
 from core.attack import describe
+from core.calibration import CalibrationReport
+from core.calibration import build as build_calibration
+from core.calibration import summary_lines as calibration_summary_lines
 from core.context import Context, Finding, Service
 from core.dedup import dedupe
 from core.detection import DetectionPlan, sigma_yaml
@@ -128,6 +135,14 @@ def ensure_analysis(ctx: Context, scope: Scope | None = None) -> None:
         except Exception as exc:
             ctx.log("report", f"Règles de détection indisponibles : {exc!r}")
             ctx.detection = None
+
+    # Calibration : le raisonneur confronte ses probabilités à ses conclusions.
+    if getattr(ctx, "calibration", None) is None:
+        try:
+            ctx.calibration = build_calibration(ctx)
+        except Exception as exc:
+            ctx.log("report", f"Calibration indisponible : {exc!r}")
+            ctx.calibration = None
 
 
 # --------------------------------------------------------------------------- #
@@ -609,6 +624,14 @@ def remediation_rows(ctx: Context) -> list[dict[str, Any]]:
     ]
 
 
+def calibration_paragraphs(ctx: Context) -> list[str]:
+    """Phrases de calibration, partagées par les quatre formats."""
+    report = getattr(ctx, "calibration", None)
+    if not isinstance(report, CalibrationReport):
+        return []
+    return calibration_summary_lines(report)
+
+
 def detection_rows(ctx: Context) -> list[dict[str, Any]]:
     """Règles de détection retenues : une seule vue pour les quatre formats."""
     plan = getattr(ctx, "detection", None)
@@ -880,6 +903,13 @@ def _decision_section(ctx: Context) -> list[str]:
                 f"{row['expected']:.1f} |"
             )
         lines.append("")
+        calibration = calibration_paragraphs(ctx)
+        if calibration:
+            lines.append("### Calibration des probabilités annoncées")
+            lines.append("")
+            for paragraph in calibration:
+                lines.append(f"- {md_text(paragraph)}")
+            lines.append("")
 
     plan = plan_rows(ctx)
     if plan:
@@ -1271,6 +1301,11 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
             for f in ctx.findings
         ],
         "remediation": plan.as_dict() if isinstance(plan, RemediationPlan) else None,
+        "calibration": (
+            getattr(ctx, "calibration", None).as_dict()
+            if isinstance(getattr(ctx, "calibration", None), CalibrationReport)
+            else None
+        ),
         "detection": (
             getattr(ctx, "detection", None).as_dict()
             if isinstance(getattr(ctx, "detection", None), DetectionPlan)
@@ -1326,6 +1361,7 @@ __all__ = [
     "SEV_ORDER",
     "STOP_REASON_LABEL",
     "attack_step_parts",
+    "calibration_paragraphs",
     "decision_paragraphs",
     "detection_rows",
     "ensure_analysis",
