@@ -43,7 +43,7 @@ Ce projet automatise le second autant que possible :
 |---|---|
 | Faux positifs présentés comme des faits | `confidence` obligatoire : `confirmed`, `firm`, `tentative`, `scanner`. Un match NVD n'est jamais « confirmé ». |
 | Score de risque décoratif | CVSS 3.1 recalculé localement (`core/cvss.py`) + score par cible pondéré par l'exposition (`core/scoring.py`). |
-| « Exploit réussi » sans preuve | `--require-evidence` + `exploit_evidence_state()` : sans preuve, aucun finding critique n'est émis. |
+| « Exploit réussi » sans preuve | `--require-evidence` **activé par défaut** (CLI et GUI) + `exploit_evidence_state()` : sans preuve, le PoC n'est pas autorisé. `--no-require-evidence` pour déroger explicitement. |
 | Rapport illisible pour un décideur | Résumé exécutif non technique + tableau de risque en page 1. |
 | Aucune aide à la correction | Plan P1→P4 avec SLA, référentiels CIS / ANSSI et procédure de vérification. |
 | Scope « à peu près » respecté | Scope gate fail-closed : hôte **et** port **et** protocole, DNS vérifié, redirections contrôlées. |
@@ -234,7 +234,7 @@ preuves HTTP capturées dans `reports/evidence/`.
 | `--config rto.yaml` | Charge une configuration explicite (sinon `rto.yaml` à la racine s'il existe). |
 | `--stealth ghost\|quiet\|normal` | Profil de discrétion (pacing + jitter). |
 | `--mode audit\|validate\|exploit` | Niveau d'agressivité ; `audit` par défaut. |
-| `--require-evidence` | Refuse d'exploiter un constat sans preuve. |
+| `--require-evidence` | Refuse d'exploiter un constat sans preuve. **Activé par défaut** ; `--no-require-evidence` pour le désactiver (déconseillé). |
 | `--exploit-min-severity` | Seuil de gravité minimal avant PoC. |
 | `--dry-run` | Vérifie les préconditions sans lancer les PoC. |
 | `--report-dir` | Dossier des rapports (défaut `reports/`) et des preuves. |
@@ -397,12 +397,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 560 tests, aucun accès réseau
+python -m pytest -q                     # 576 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **560 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **576 tests** passent en moins de 9 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -594,6 +594,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Limites connues documentées et mesurées (proxy Docker Desktop, rpcclient)
 - [x] Angles morts de collecte déclarés par le rapport (section « Limites de la collecte »)
 - [x] Provenance des ports importés : jamais présentés comme « vus par cet outil »
+- [x] Exigence de preuve effective en CLI (elle était inatteignable dans le câblage)
 - [x] Lab docker-compose (DVWA, Juice Shop, Metasploitable optionnel)
 - [x] Connecteur **Nessus v2** (import de résultats, périmètre appliqué)
 - [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)
