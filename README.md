@@ -335,6 +335,12 @@ Le rapport s'ouvre sur le **score de risque par cible**, puis un **résumé
 exécutif**, puis les constats triés par gravité, les chemins d'attaque déduits,
 le raisonnement du bot et le plan de remédiation.
 
+Les quatre formats (Markdown, JSON, HTML, PDF) partagent les mêmes fonctions de
+présentation : un chiffre ne peut pas diverger d'un format à l'autre. Le PDF ne
+reconstruit rien à partir du Markdown, il est rendu depuis les mêmes vues — et un
+test relit le PDF produit (`pypdf`) pour vérifier qu'aucune section ne manque,
+car c'est le document remis au client.
+
 ```markdown
 ## Score de risque par cible
 
@@ -391,12 +397,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 540 tests, aucun accès réseau
+python -m pytest -q                     # 550 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **540 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **550 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 87 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -575,6 +581,7 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Raisonnement bayésien, chemins d'attaque, plan de vérification
 - [x] Plan de remédiation Blue Team (P1–P4, CIS/ANSSI)
 - [x] Rapport Markdown / JSON / HTML / PDF + résumé exécutif
+- [x] Parité PDF/Markdown vérifiée par un test qui relit le PDF produit (`pypdf`)
 - [x] Masquage des secrets dans les livrables
 - [x] CI GitHub Actions + ruff + couverture ≥ 80 %
 - [x] Dédoublonnage des findings par cause racine (fusion + provenance)

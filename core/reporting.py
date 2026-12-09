@@ -404,6 +404,27 @@ def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
     return rows
 
 
+def plan_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
+    """Actions de vérification que le raisonneur veut exécuter, dans l'ordre.
+
+    Vue partagée par le Markdown et le PDF : le plan affiché est le plan réel
+    du raisonneur, jamais une reformulation propre à un format de sortie.
+    """
+    result = getattr(ctx, "reasoning", None)
+    if not isinstance(result, ReasoningResult):
+        return []
+    return [
+        {
+            "order": action.order,
+            "phase": action.phase,
+            "action": action.action,
+            "host": action.host,
+            "expected": action.expected_value,
+        }
+        for action in result.plan[:limit]
+    ]
+
+
 def remediation_rows(ctx: Context) -> list[dict[str, Any]]:
     """Actions de correction, triées par priorité puis par gravité."""
     plan = getattr(ctx, "remediation", None)
@@ -430,6 +451,73 @@ def remediation_rows(ctx: Context) -> list[dict[str, Any]]:
         }
         for item in ordered
     ]
+
+
+def severity_counts(ctx: Context) -> dict[str, int]:
+    """Nombre de constats par sévérité (une seule source pour les quatre formats)."""
+    return _severity_counts(ctx)
+
+
+def mitre_rows(ctx: Context) -> list[dict[str, Any]]:
+    """Techniques MITRE ATT&CK citées par les constats, et combien de fois.
+
+    Une technique n'est listée que si un constat la référence : la couverture
+    affichée est donc **mesurée**, pas une liste de courses théorique.
+    """
+    counts: dict[str, int] = {}
+    for finding in ctx.findings:
+        for technique in finding.attack_refs:
+            counts[technique] = counts.get(technique, 0) + 1
+    return [
+        {"technique": technique, "label": describe(technique), "count": counts[technique]}
+        for technique in sorted(counts)
+    ]
+
+
+#: Mesures de discrétion déclarées par l'outil. Elles sont factuelles (ce que le
+#: code fait) et non des promesses : d'où la liste figée ici.
+FOOTPRINT_MEASURES = (
+    "Timing lent + jitter aléatoire entre les actions (passe sous les seuils d'alerte).",
+    "Aucun fichier déposé sur la cible ; outils temporaires nettoyés côté attaquant.",
+    "Nombre d'actions réseau minimisé (scans ciblés, pas de balayage exhaustif).",
+    "Aucune altération des journaux de la cible (volontaire : vider un log est lui-même "
+    "très détecté — la furtivité consiste à ne pas déclencher l'alerte, pas à l'effacer).",
+)
+
+
+def footprint_summary(ctx: Context, stealth_name: str | None) -> dict[str, Any]:
+    """Empreinte de la mission, mesurée puis interprétée.
+
+    « Rentrer et sortir sans être détecté » se prouve en **mesurant son bruit**,
+    pas en effaçant des traces. On compte donc les actions réseau réellement
+    dirigées vers la cible, en séparant celles qui ne la touchent pas (requêtes
+    NVD) : elles ne peuvent pas déclencher la blue team.
+    """
+    scans = sum(
+        1 for entry in ctx.timeline
+        if entry["module"] == "nmap-recon" and "Scan" in entry["message"]
+    )
+    auth_attempts = sum(1 for entry in ctx.timeline if entry["module"] == "default-creds-http")
+    cve_queries = sum(
+        1 for entry in ctx.timeline
+        if entry["module"] == "cve-lookup" and "NVD" in entry["message"]
+    )
+    target_actions = scans + auth_attempts
+    if stealth_name == "ghost" and target_actions <= 5:
+        risk = "FAIBLE — low-and-slow, peu d'actions, bien étalées."
+    elif stealth_name == "normal":
+        risk = "ÉLEVÉ — profil rapide/agressif, susceptible de déclencher des alertes."
+    else:
+        risk = "MODÉRÉ — rythme maîtrisé mais surveiller le volume d'actions."
+    return {
+        "profile": stealth_name or "non précisé",
+        "scans": scans,
+        "auth_attempts": auth_attempts,
+        "cve_queries": cve_queries,
+        "target_actions": target_actions,
+        "detection_risk": risk,
+        "measures": list(FOOTPRINT_MEASURES),
+    }
 
 
 def decision_paragraphs(ctx: Context) -> list[str]:
@@ -605,16 +693,16 @@ def _decision_section(ctx: Context) -> list[str]:
             )
         lines.append("")
 
-    result = getattr(ctx, "reasoning", None)
-    if isinstance(result, ReasoningResult) and result.plan:
+    plan = plan_rows(ctx)
+    if plan:
         lines.append("### Plan de vérification recommandé")
         lines.append("")
         lines.append("| # | Phase | Action | Cible | Valeur attendue |")
         lines.append("|---|---|---|---|---:|")
-        for action in result.plan:
+        for action in plan:
             lines.append(
-                f"| {action.order} | {action.phase} | {action.action} | "
-                f"`{action.host}` | {action.expected_value:.2f} |"
+                f"| {action['order']} | {action['phase']} | {action['action']} | "
+                f"`{action['host']}` | {action['expected']:.2f} |"
             )
         lines.append("")
     return lines
@@ -702,38 +790,22 @@ def _footprint_section(ctx: Context, stealth_name: str | None) -> list[str]:
     MESURANT son bruit, pas en effaçant des traces. On compte les actions
     réseau par type et on estime le risque de détection.
     """
+    data = footprint_summary(ctx, stealth_name)
     lines: list[str] = []
     lines.append("## 6. Empreinte & furtivité (OPSEC)")
     lines.append("")
-
-    # Classe les entrées de la timeline par type d'action réseau.
-    noisy_scans = sum(1 for e in ctx.timeline if e["module"] == "nmap-recon" and "Scan" in e["message"])
-    exploit_tries = sum(1 for e in ctx.timeline if e["module"] == "default-creds-http")
-    cve_queries = sum(1 for e in ctx.timeline if e["module"] == "cve-lookup" and "NVD" in e["message"])
-
-    lines.append(f"- Profil de furtivité utilisé : **{stealth_name or 'non précisé'}**")
-    lines.append(f"- Scans réseau émis vers les cibles : {noisy_scans}")
-    lines.append(f"- Tentatives d'authentification : {exploit_tries}")
-    lines.append(f"- Requêtes CVE (vers le NIST, PAS vers la cible — non détectable par la blue team) : {cve_queries}")
+    lines.append(f"- Profil de furtivité utilisé : **{data['profile']}**")
+    lines.append(f"- Scans réseau émis vers les cibles : {data['scans']}")
+    lines.append(f"- Tentatives d'authentification : {data['auth_attempts']}")
+    lines.append(
+        "- Requêtes CVE (vers le NIST, PAS vers la cible — non détectable par la "
+        f"blue team) : {data['cve_queries']}"
+    )
     lines.append("")
-
-    # Estimation qualitative du risque de détection.
-    target_actions = noisy_scans + exploit_tries
-    if stealth_name == "ghost" and target_actions <= 5:
-        risk = "FAIBLE — low-and-slow, peu d'actions, bien étalées."
-    elif stealth_name == "normal":
-        risk = "ÉLEVÉ — profil rapide/agressif, susceptible de déclencher des alertes."
-    else:
-        risk = "MODÉRÉ — rythme maîtrisé mais surveiller le volume d'actions."
-    lines.append(f"- **Risque de détection estimé : {risk}**")
+    lines.append(f"- **Risque de détection estimé : {data['detection_risk']}**")
     lines.append("")
-
     lines.append("### Mesures de discrétion appliquées")
-    lines.append("- Timing lent + jitter aléatoire entre les actions (passe sous les seuils d'alerte).")
-    lines.append("- Aucun fichier déposé sur la cible ; outils temporaires nettoyés côté attaquant.")
-    lines.append("- Nombre d'actions réseau minimisé (scans ciblés, pas de balayage exhaustif).")
-    lines.append("- Aucune altération des journaux de la cible (volontaire : vider un log est lui-même")
-    lines.append("  très détecté — la furtivité consiste à ne pas déclencher l'alerte, pas à l'effacer).")
+    lines.extend(f"- {measure}" for measure in data["measures"])
     lines.append("")
     return lines
 
@@ -852,16 +924,13 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         lines.append(f"- Source : module `{f.source_module}` — {f.timestamp}")
         lines.append("")
 
-    # 3bis. Couverture MITRE ATT&CK
-    techs: dict[str, int] = {}
-    for f in ctx.findings:
-        for t in f.attack_refs:
-            techs[t] = techs.get(t, 0) + 1
-    if techs:
+    # 3bis. Couverture MITRE ATT&CK (même vue que le PDF)
+    techniques = mitre_rows(ctx)
+    if techniques:
         lines.append("## 3bis. Couverture MITRE ATT&CK")
         lines.append("")
-        for t in sorted(techs):
-            lines.append(f"- {describe(t)} — {techs[t]} finding(s)")
+        for row in techniques:
+            lines.append(f"- {row['label']} — {row['count']} finding(s)")
         lines.append("")
 
     # 3ter / 3quater : chemins d'attaque + raisonnement
@@ -981,6 +1050,7 @@ def _finding_json(finding: Finding) -> dict:
 
 __all__ = [
     "CONF_LABEL",
+    "FOOTPRINT_MEASURES",
     "PRIORITY_LABEL",
     "SEV_LABEL",
     "SEV_ORDER",
@@ -989,13 +1059,17 @@ __all__ = [
     "ensure_analysis",
     "executive_paragraphs",
     "finding_cvss_text",
+    "footprint_summary",
     "generate",
     "generate_json",
     "hypothesis_rows",
     "investigation_consequence",
+    "mitre_rows",
     "path_rows",
+    "plan_rows",
     "remediation_rows",
     "risk_rows",
     "service_provenance_label",
+    "severity_counts",
     "stop_reason_label",
 ]

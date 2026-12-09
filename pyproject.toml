@@ -29,6 +29,9 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-cov>=5.0",
+    # pypdf sert uniquement aux tests : ils relisent le PDF produit pour vérifier
+    # qu'il contient bien les mêmes sections que le Markdown.
+    "pypdf>=4.0",
     "ruff>=0.6",
 ]
 

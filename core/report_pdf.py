@@ -29,17 +29,28 @@ from core.reporting import (
     _finding_report_fields,
     _finding_steps,
     _risk_score,
+    _service_provenance,
+    decision_paragraphs,
     ensure_analysis,
     executive_paragraphs,
     finding_cvss_text,
+    footprint_summary,
+    hypothesis_rows,
     investigation_consequence,
+    mitre_rows,
     path_rows,
+    plan_rows,
     remediation_rows,
     risk_rows,
     service_provenance_label,
+    severity_counts,
     stop_reason_label,
 )
 from core.scope import Scope
+
+#: Nombre d'entrées de timeline rendues dans le PDF. Le Markdown les garde
+#: toutes ; le PDF est un livrable à lire, donc on le borne et on le dit.
+TIMELINE_PDF_LIMIT = 60
 
 SEV_RGB = {
     "critical": (127, 29, 29), "high": (185, 28, 28), "medium": (194, 65, 12),
@@ -59,6 +70,13 @@ def _latin1(text: str) -> str:
     for k, v in repl.items():
         text = text.replace(k, v)
     return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def _clip(text: object, limit: int) -> str:
+    """Tronque proprement une cellule : couper un mot en plein milieu se lit
+    comme un bug d'affichage dans le document remis au client."""
+    value = str(text)
+    return value if len(value) <= limit else value[: limit - 3].rstrip() + "..."
 
 
 def _row(pdf, cells: list[tuple[float, str]], height: float = 5) -> None:
@@ -134,6 +152,30 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
         _mc(pdf, 5, _latin1("- " + detail))
     pdf.ln(2)
 
+    # 1. Synthese : les chiffres à retenir, avec la provenance des services.
+    _h2(pdf, "1. Synthese")
+    pdf.set_font("Helvetica", "", 10)
+    probed, imported, inferred, unknown = _service_provenance(ctx)
+    _mc(pdf, 5, _latin1(f"- Hotes analyses : {len(ctx.hosts)}"))
+    _mc(pdf, 5, _latin1(f"- Services recenses : {len(ctx.all_services())}"))
+    if imported:
+        _mc(pdf, 5, _latin1(
+            f"  dont {imported} issu(s) d'un import scanner : presence affirmee par "
+            "le fichier, non reverifiee par cet outil"
+        ))
+    if inferred:
+        _mc(pdf, 5, _latin1(f"  dont {inferred} deduit(s) du seul numero de port"))
+    if probed:
+        _mc(pdf, 5, _latin1(f"  dont {probed} confirme(s) par une reponse du service"))
+    if unknown:
+        _mc(pdf, 5, _latin1(f"  dont {unknown} sans methode d'identification consignee"))
+    _mc(pdf, 5, _latin1(f"- Findings : {len(ctx.findings)}"))
+    counts = severity_counts(ctx)
+    for severity in ("critical", "high", "medium", "low", "info"):
+        if counts.get(severity):
+            _mc(pdf, 5, _latin1(f"  {SEV_LABEL[severity]} : {counts[severity]}"))
+    pdf.ln(2)
+
     # Surface d'attaque
     _h2(pdf, "Surface d'attaque")
     for host in ctx.hosts.values():
@@ -186,6 +228,15 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             pdf.set_text_color(0)
         pdf.ln(2)
 
+    # 3bis. Couverture MITRE ATT&CK (même vue que le Markdown)
+    techniques = mitre_rows(ctx)
+    if techniques:
+        _h2(pdf, "Couverture MITRE ATT&CK")
+        pdf.set_font("Helvetica", "", 9)
+        for row in techniques:
+            _mc(pdf, 5, _latin1(f"- {row['label']} - {row['count']} finding(s)"))
+        pdf.ln(2)
+
     # Chemins d'attaque
     paths = path_rows(ctx)
     if paths:
@@ -196,6 +247,65 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
                 f"{index}. {row['name']} - probabilite {row['probability']}%, "
                 f"impact CVSS {row['impact']:.1f}, criticite {row['score']:.1f}/10"
             ))
+        pdf.ln(2)
+
+    # 3quater. Comment le bot a decide : le recit du raisonnement lui-meme,
+    # les hypotheses ponderees et le plan de verification (memes vues que le
+    # Markdown). Sans cela, le PDF affirmait des conclusions sans montrer sur
+    # quoi elles reposent : impossible a defendre a l'oral.
+    decision = decision_paragraphs(ctx)
+    hypotheses = hypothesis_rows(ctx)
+    if decision or hypotheses:
+        _h2(pdf, "Comment le bot a decide")
+        pdf.set_font("Helvetica", "", 10)
+        for paragraph in decision:
+            _mc(pdf, 5, _latin1(paragraph))
+            pdf.ln(1)
+        if hypotheses:
+            pdf.set_font("Helvetica", "B", 8)
+            _row(pdf, [(58, "Hypothese"), (30, "Cible"), (16, "Prob."),
+                       (28, "Etat"), (16, "CVSS"), (22, "Risque attendu")])
+            pdf.set_font("Helvetica", "", 8)
+            for row in hypotheses:
+                _row(pdf, [
+                    (58, _clip(row["title"], 40)),
+                    (30, _clip(row["host"], 18)),
+                    (16, f"{row['probability']}%"),
+                    (28, _clip(row["status"], 20)),
+                    (16, f"{row['cvss']:.1f}"),
+                    (22, f"{row['expected']:.1f}"),
+                ])
+            pdf.ln(2)
+        plan = plan_rows(ctx)
+        if plan:
+            pdf.set_font("Helvetica", "B", 10)
+            _mc(pdf, 6, _latin1("Plan de verification recommande"))
+            pdf.set_font("Helvetica", "B", 8)
+            _row(pdf, [(10, "#"), (34, "Phase"), (70, "Action"),
+                       (30, "Cible"), (26, "Valeur attendue")])
+            pdf.set_font("Helvetica", "", 8)
+            for action in plan:
+                _row(pdf, [
+                    (10, str(action["order"])),
+                    (34, _clip(action["phase"], 22)),
+                    (70, _clip(action["action"], 48)),
+                    (30, _clip(action["host"], 18)),
+                    (26, f"{action['expected']:.2f}"),
+                ])
+            pdf.ln(2)
+
+    # 4. Deroulement de la mission (borne, et tronçature dite explicitement)
+    if ctx.timeline:
+        _h2(pdf, "Deroulement de la mission")
+        pdf.set_font("Helvetica", "", 8)
+        shown = list(ctx.timeline)[-TIMELINE_PDF_LIMIT:]
+        if len(ctx.timeline) > len(shown):
+            _mc(pdf, 4, _latin1(
+                f"{len(ctx.timeline)} entrees au total ; les {len(shown)} dernieres "
+                "sont listees (le detail complet est dans le rapport Markdown)."
+            ))
+        for entry in shown:
+            _mc(pdf, 4, _latin1(f"{entry['ts']}  [{entry['module']}] {entry['message']}"))
         pdf.ln(2)
 
     # Investigation adaptative
@@ -243,6 +353,23 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             _mc(pdf, 5, _latin1(f"  Action: {row['action']}"))
             _mc(pdf, 5, _latin1(f"  Verification: {row['verification']}  |  Referentiels: {controls}"))
         pdf.ln(1)
+
+    # 6. Empreinte & furtivite (OPSEC) : meme vue que le Markdown.
+    footprint = footprint_summary(ctx, stealth_name)
+    _h2(pdf, "Empreinte & furtivite (OPSEC)")
+    pdf.set_font("Helvetica", "", 9)
+    _mc(pdf, 5, _latin1(f"- Profil de furtivite utilise : {footprint['profile']}"))
+    _mc(pdf, 5, _latin1(f"- Scans reseau emis vers les cibles : {footprint['scans']}"))
+    _mc(pdf, 5, _latin1(f"- Tentatives d'authentification : {footprint['auth_attempts']}"))
+    _mc(pdf, 5, _latin1(
+        "- Requetes CVE vers le NIST (pas vers la cible, donc non detectable par "
+        f"la blue team) : {footprint['cve_queries']}"
+    ))
+    _mc(pdf, 5, _latin1(f"- Risque de detection estime : {footprint['detection_risk']}"))
+    _mc(pdf, 5, _latin1("Mesures de discretion appliquees :"))
+    for measure in footprint["measures"]:
+        _mc(pdf, 5, _latin1(f"  - {measure}"))
+    pdf.ln(2)
 
     # Limites de la collecte : ce qui n'a pas pu etre teste, dit explicitement.
     limitations = list(getattr(ctx, "limitations", []) or [])
