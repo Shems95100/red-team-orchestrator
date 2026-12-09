@@ -397,13 +397,13 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 550 tests, aucun accès réseau
+python -m pytest -q                     # 560 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **550 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
-- **Couverture : 93 % sur `core/`, 87 % sur `core/` + `modules/`** (mesurée, non estimée) ;
+- **560 tests** passent en moins de 8 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.
