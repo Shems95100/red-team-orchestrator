@@ -426,7 +426,9 @@ def hypothesis_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
             "service": ", ".join(dict.fromkeys(services)) or lead.service_key,
             "services_count": len(set(services)),
             "probability": round(lead.probability * 100),
-            "status": STATUS_LABEL.get(lead.status, lead.status),
+            # Un groupe hétérogène ne doit pas hériter du meilleur état.
+            "status": hypothesis_status(group),
+            "status_mixed": len({h.status for h in group}) > 1,
             "cvss": lead.cvss,
             "expected": lead.expected_risk(),
             "evidence": [e.description for e in lead.evidence],
@@ -456,6 +458,37 @@ def hypothesis_target(row: dict[str, Any]) -> str:
         if part.strip()
     ]
     return f"{host} ({', '.join(ports)})" if ports else host
+
+
+def attack_step_parts(step: dict[str, Any]) -> tuple[str, str]:
+    """Décompose une étape en (texte, hôte à afficher ou chaîne vide).
+
+    ``AttackStep.host`` existe pour porter la cible ; mais plusieurs étapes la
+    répètent déjà dans leur phrase (« Interface d'administration exposée sur
+    127.0.0.1 »). Le rendu ajoutait l'hôte une seconde fois, produisant
+    « … sur 127.0.0.1 ``127.0.0.1`` » dans les quatre formats. On ne réaffiche
+    donc l'hôte que s'il n'est pas déjà nommé dans la description.
+    """
+    description = str(step.get("description") or "").strip()
+    host = str(step.get("host") or "").strip()
+    if not host or host in description:
+        return description, ""
+    return description, host
+
+
+def hypothesis_status(group: list[Any]) -> str:
+    """État affiché pour une hypothèse fusionnée sur plusieurs services.
+
+    Les hypothèses sont instanciées par service : si un port est confirmé et
+    l'autre seulement ouvert, afficher « confirmée » pour la ligne entière
+    reviendrait à étendre à deux services le résultat d'un seul. On retient donc
+    l'état **le moins avancé** du groupe — vrai pour au moins un service, et qui
+    ne promet rien de plus que ce qui a été démontré.
+    """
+    rank = {"open": 0, "supported": 1, "confirmed": 2, "refuted": 3}
+    statuses = [str(getattr(hyp, "status", "open")) for hyp in group] or ["open"]
+    weakest = min(statuses, key=lambda value: rank.get(value, 0))
+    return STATUS_LABEL.get(weakest, weakest)
 
 
 def plan_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
@@ -714,9 +747,11 @@ def _attack_paths_section(ctx: Context) -> list[str]:
     for index, row in enumerate(rows, start=1):
         lines.append(f"### Chemin {index} — {row['name']}")
         for step_no, step in enumerate(row["steps"], start=1):
+            text, host = attack_step_parts(step)
+            suffix = f" `{host}`" if host else ""
             lines.append(
                 f"{step_no}. **{step['tactic']}** ({step['technique']}) — "
-                f"{step['description']} `{step['host']}`"
+                f"{text}{suffix}"
             )
         lines.append("")
     return lines
@@ -1109,6 +1144,7 @@ __all__ = [
     "SEV_LABEL",
     "SEV_ORDER",
     "STOP_REASON_LABEL",
+    "attack_step_parts",
     "decision_paragraphs",
     "ensure_analysis",
     "executive_paragraphs",
@@ -1117,6 +1153,7 @@ __all__ = [
     "generate",
     "generate_json",
     "hypothesis_rows",
+    "hypothesis_status",
     "hypothesis_target",
     "investigation_consequence",
     "mitre_rows",

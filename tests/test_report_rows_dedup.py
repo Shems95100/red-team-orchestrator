@@ -14,6 +14,8 @@ web) :
 Ces tests vérifient le rendu, pas seulement l'objet interne.
 """
 
+from types import SimpleNamespace
+
 from core import reporting
 from core.context import Context, Service
 from core.reasoning import reason
@@ -145,3 +147,61 @@ def test_narrative_does_not_say_link_host_to_itself() -> None:
 
     assert f"relie {HOST} à {HOST}" not in line
     assert f"sur {HOST}" in line
+
+
+# --------------------------------------------------------------------------- #
+# Étapes de chemin : l'hôte n'est pas écrit deux fois
+# --------------------------------------------------------------------------- #
+
+def test_step_host_is_not_repeated_when_already_named() -> None:
+    # Les étapes sont construites « <titre> sur <hôte> » ; le rendu ajoutait
+    # l'hôte une seconde fois en fin de ligne.
+    text, host = reporting.attack_step_parts(
+        {"description": f"Interface exposée sur {HOST}", "host": HOST}
+    )
+
+    assert text == f"Interface exposée sur {HOST}"
+    assert host == "", "l'hôte est déjà dans la phrase, il ne doit pas être réaffiché"
+
+
+def test_step_host_is_shown_when_the_sentence_omits_it() -> None:
+    text, host = reporting.attack_step_parts(
+        {"description": "Version du serveur web divulguée", "host": HOST}
+    )
+
+    assert text == "Version du serveur web divulguée"
+    assert host == HOST
+
+
+def test_rendered_steps_never_repeat_the_host(tmp_path) -> None:
+    ctx = _ctx_with_reasoning()
+    text = reporting.generate(ctx, tmp_path / "r.md").read_text(encoding="utf-8")
+
+    # Forme fautive observée : « … sur 10.0.0.9 `10.0.0.9` ».
+    assert f"{HOST} `{HOST}`" not in text
+
+
+# --------------------------------------------------------------------------- #
+# État d'une hypothèse fusionnée
+# --------------------------------------------------------------------------- #
+
+def test_merged_hypothesis_reports_the_weakest_status() -> None:
+    """Un port confirmé + un port ouvert ne font pas une ligne « confirmée ». """
+    group = [SimpleNamespace(status="confirmed"), SimpleNamespace(status="open")]
+
+    assert reporting.hypothesis_status(group) == reporting.STATUS_LABEL["open"]
+
+
+def test_homogeneous_hypothesis_keeps_its_status() -> None:
+    group = [SimpleNamespace(status="supported"), SimpleNamespace(status="supported")]
+
+    assert reporting.hypothesis_status(group) == reporting.STATUS_LABEL["supported"]
+
+
+def test_merged_row_flags_mixed_statuses() -> None:
+    """Le tableau signale un groupe hétérogène pour que le lecteur le sache."""
+    rows = reporting.hypothesis_rows(_ctx_with_reasoning())
+
+    assert rows
+    assert all("status_mixed" in row for row in rows)
+    assert not any(row["status_mixed"] for row in rows)

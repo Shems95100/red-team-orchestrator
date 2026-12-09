@@ -29,6 +29,7 @@ from core.reporting import (
     _finding_report_fields,
     _finding_steps,
     _risk_score,
+    attack_step_parts,
     decision_paragraphs,
     ensure_analysis,
     executive_paragraphs,
@@ -220,8 +221,11 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
         for index, row in enumerate(paths, start=1):
             h.append(f"<h3>Chemin {index} — {escape(row['name'])}</h3><ol>")
             for step in row["steps"]:
+                text, host = attack_step_parts(step)
+                # L'hôte n'est affiché que s'il n'est pas déjà nommé dans la phrase.
+                suffix = f" <code>{escape(host)}</code>" if host else ""
                 h.append(f"<li><b>{escape(step['tactic'])}</b> ({escape(step['technique'])}) — "
-                         f"{escape(step['description'])} <code>{escape(step['host'])}</code></li>")
+                         f"{escape(text)}{suffix}</li>")
             h.append("</ol>")
 
     # --- Raisonnement ------------------------------------------------------- #
