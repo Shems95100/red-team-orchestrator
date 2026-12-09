@@ -32,10 +32,12 @@ from core.reporting import (
     ensure_analysis,
     executive_paragraphs,
     finding_cvss_text,
+    investigation_consequence,
     path_rows,
     remediation_rows,
     risk_rows,
     service_provenance_label,
+    stop_reason_label,
 )
 from core.scope import Scope
 
@@ -211,7 +213,12 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
             f"tests executes : {summary.get('tests_run', 0)} | "
             f"ecartes : {refuted}"
         ))
-        _mc(pdf, 5, _latin1(f"Arret : {investigation.get('stop_reason', 'n/a')}"))
+        _mc(pdf, 5, _latin1(
+            f"Arret : {stop_reason_label(investigation.get('stop_reason'))}"
+        ))
+        consequence = investigation_consequence(investigation)
+        if consequence:
+            _mc(pdf, 5, _latin1(consequence))
         pdf.ln(2)
 
     # Plan de remédiation

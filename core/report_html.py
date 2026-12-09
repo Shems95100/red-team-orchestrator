@@ -34,10 +34,12 @@ from core.reporting import (
     executive_paragraphs,
     finding_cvss_text,
     hypothesis_rows,
+    investigation_consequence,
     path_rows,
     remediation_rows,
     risk_rows,
     service_provenance_label,
+    stop_reason_label,
 )
 from core.scope import Scope
 
@@ -257,9 +259,12 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
             f"<td>{summary.get('scanner_reported', 0)}</td>"
             f"<td>{summary.get('tests_run', 0)}</td>"
             f"<td>{refuted}</td>"
-            f"<td><code>{escape(str(investigation.get('stop_reason', 'n/a')))}</code></td></tr>"
+            f"<td>{escape(stop_reason_label(investigation.get('stop_reason')))}</td></tr>"
         )
         h.append("</table>")
+        consequence = investigation_consequence(investigation)
+        if consequence:
+            h.append(f"<p class='muted'>{escape(consequence)}</p>")
         if refuted:
             h.append("<p class='muted'>Les constats écartés restent listés, rétrogradés en "
                      "information : la trace du test négatif est conservée.</p>")

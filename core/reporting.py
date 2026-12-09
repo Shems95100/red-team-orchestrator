@@ -62,6 +62,17 @@ PRIORITY_LABEL = {
     "P3": "P3 — planifié (sous 90 jours)",
     "P4": "P4 — durcissement continu (sous 6 mois)",
 }
+# Cause d'arrêt de l'investigation : le rapport ne doit pas afficher du jargon
+# anglais non expliqué (« no_progress ») à un lecteur non technique.
+STOP_REASON_LABEL = {
+    "sufficient_proof": "preuve suffisante — l'objectif était atteint, inutile d'insister",
+    "no_progress": "aucun test restant n'apporterait d'information sur les hypothèses ouvertes",
+    "frontier_empty": "plus aucune hypothèse ouverte à tester",
+    "budget_exhausted": "quota de requêtes atteint",
+    "time_exhausted": "délai de mission atteint",
+    "authorization_insufficient": "étape sensible non autorisée (hors périmètre d'action accordé)",
+    "scope_blocked": "cible hors périmètre autorisé",
+}
 STATUS_LABEL = {
     "confirmed": "confirmée",
     "supported": "appuyée",
@@ -133,6 +144,41 @@ def service_provenance_label(service: Service) -> str:
     présente un service importé comme un port vérifié.
     """
     return SERVICE_PROVENANCE_TAGS.get((service.method or "").lower(), "")
+
+
+def stop_reason_label(code: str | None) -> str:
+    """Traduit une cause d'arrêt machine en phrase lisible.
+
+    Le JSON garde le code brut (exploitable par un outil) ; le rapport humain
+    affiche une explication, pour qu'une ligne « Arrêt : no_progress » ne laisse
+    pas le lecteur deviner ce que le bot a fait.
+    """
+    key = str(code or "").strip().lower()
+    return STOP_REASON_LABEL.get(key, str(code) if code else "non renseignée")
+
+
+def investigation_consequence(investigation: dict) -> str:
+    """Phrase qui tire la conséquence quand **aucun** test de confirmation n'a tourné.
+
+    Le bilan peut afficher « 5 hypothèses, 0 test » sans que le lecteur en
+    comprenne la portée : il faut dire explicitement que les constats restent
+    au stade « signalé par scanner », donc non vérifiés par cet outil.
+    """
+    summary = investigation.get("summary") or {}
+    try:
+        tests_run = int(summary.get("tests_run", 0) or 0)
+        unverified = int(summary.get("scanner_reported", 0) or 0)
+        total = int(summary.get("hypotheses_total", 0) or 0)
+    except (TypeError, ValueError):
+        return ""
+    if tests_run or not total:
+        return ""
+    count = unverified or total
+    return (
+        f"Aucun test de confirmation n'a été exécuté : les {count} constat(s) concerné(s) "
+        "restent au niveau « signalé par scanner », non vérifiés par cet outil. "
+        "Ni confirmés, ni écartés."
+    )
 
 
 def _service_provenance(ctx: Context) -> tuple[int, int, int, int]:
@@ -851,7 +897,10 @@ def generate(ctx: Context, out_path: str | Path = "rapport.md", stealth_name: st
         lines.append(f"- Au stade « signalé par scanner » (non vérifié) : {summ.get('scanner_reported', 0)}")
         lines.append(f"- Impact démontré : {summ.get('impact_demonstrated', 0)}")
         lines.append(f"- Tests exécutés : {summ.get('tests_run', 0)}")
-        lines.append(f"- Arrêt : {investigation.get('stop_reason', 'n/a')}")
+        lines.append(f"- Arrêt : {stop_reason_label(investigation.get('stop_reason'))}")
+        consequence = investigation_consequence(investigation)
+        if consequence:
+            lines.append(f"- {consequence}")
         lines.append("")
 
     # §6 — Carte de furtivité / OPSEC
@@ -935,6 +984,7 @@ __all__ = [
     "PRIORITY_LABEL",
     "SEV_LABEL",
     "SEV_ORDER",
+    "STOP_REASON_LABEL",
     "decision_paragraphs",
     "ensure_analysis",
     "executive_paragraphs",
@@ -942,8 +992,10 @@ __all__ = [
     "generate",
     "generate_json",
     "hypothesis_rows",
+    "investigation_consequence",
     "path_rows",
     "remediation_rows",
     "risk_rows",
     "service_provenance_label",
+    "stop_reason_label",
 ]
