@@ -83,6 +83,26 @@ class ServicePattern:
         return bool(self.product_re and target and self.product_re.search(target))
 
 
+#: Ports conventionnellement dédiés à TLS (nmap les nomme ``https``/``ssl``).
+TLS_PORTS = frozenset({443, 4443, 8443, 9443, 10443})
+#: Noms de service qui impliquent une négociation TLS sur le port observé.
+TLS_SERVICE_NAMES = frozenset({"https", "https-alt", "ssl", "ssl/http", "tls"})
+
+
+def speaks_tls(service: Service) -> bool:
+    """Le service négocie-t-il TLS sur son propre port ?
+
+    On s'en tient aux deux signaux que nmap fournit réellement — nom de service
+    et numéro de port — parce que ni le produit ni la bannière ne prouvent un
+    handshake TLS. Cette fonction existe pour une raison précise : sans elle,
+    l'hypothèse « TLS faible » était attachée au HTTP en clair (port 8081), et
+    la probe allait négocier sur un *autre* port (8443) tout en étant rapportée
+    contre le 8081. La preuve était réelle, sa provenance était fausse.
+    """
+    name = (service.name or "").strip().lower()
+    return service.port in TLS_PORTS or name in TLS_SERVICE_NAMES
+
+
 # --------------------------------------------------------------------------- #
 # Références de durcissement (noms de contrôles vérifiables)
 # --------------------------------------------------------------------------- #
@@ -539,7 +559,7 @@ PATTERNS: tuple[ServicePattern, ...] = (
         ports=frozenset({80, 443, 8080, 8443, 8000, 8888}),
         names=frozenset({"http", "https", "http-proxy", "http-alt", "ssl/http"}),
         criticality="high",
-        hypotheses=(HTTP_HEADERS, HTTP_APP_CHECK, HTTP_DIR_LISTING, HTTP_ADMIN_PANEL, HTTP_VERSION, HTTP_TLS_WEAK),
+        hypotheses=(HTTP_HEADERS, HTTP_APP_CHECK, HTTP_DIR_LISTING, HTTP_ADMIN_PANEL, HTTP_VERSION),
     ),
     ServicePattern(
         label="Base de données",
@@ -600,7 +620,7 @@ PATTERNS: tuple[ServicePattern, ...] = (
         label="Serveur NGINX",
         product_re=re.compile(r"nginx", re.I),
         criticality="high",
-        hypotheses=(HTTP_VERSION, HTTP_HEADERS, HTTP_TLS_WEAK),
+        hypotheses=(HTTP_VERSION, HTTP_HEADERS),
     ),
 )
 
@@ -630,6 +650,12 @@ def hypotheses_for(service: Service) -> list[HypothesisTemplate]:
     for pattern in patterns_for(service):
         for template in pattern.hypotheses:
             seen.setdefault(template.key, template)
+    # L'hypothèse TLS ne vaut que si CE service négocie TLS : l'attacher à du
+    # HTTP en clair faisait tester un autre port que celui décrit dans le
+    # rapport. On l'ajoute donc ici, sur le service lui-même, et non dans les
+    # motifs « serveur web » qui couvrent aussi 80/8080/8000/8888.
+    if speaks_tls(service):
+        seen.setdefault(HTTP_TLS_WEAK.key, HTTP_TLS_WEAK)
     return sorted(seen.values(), key=lambda t: t.prior, reverse=True)
 
 
@@ -689,6 +715,8 @@ __all__ = [
     "KNOWN_CVE_PATTERNS",
     "PATTERNS",
     "TEMPLATE_INDEX",
+    "TLS_PORTS",
+    "TLS_SERVICE_NAMES",
     "HypothesisTemplate",
     "ServicePattern",
     "all_templates",
@@ -697,5 +725,6 @@ __all__ = [
     "hypotheses_for",
     "known_cves",
     "patterns_for",
+    "speaks_tls",
     "template",
 ]

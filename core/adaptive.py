@@ -72,6 +72,8 @@ PROBE_FOR_HYPOTHESIS: dict[str, str] = {
     "http-missing-headers": "verify-security-headers",
     "http-version-disclosure": "verify-version-disclosure",
     "http-admin-panel": "verify-admin-surface",
+    "http-directory-listing": "verify-directory-listing",
+    "tls-weak-config": "verify-tls-config",
 }
 
 #: Libellés français des verdicts, pour le rapport.
@@ -296,6 +298,10 @@ def _probe_target(hyp: Hypothesis) -> ProbeTarget:
         vuln_type=PROBE_VULN_TYPE,
         title=hyp.title,
         confidence=Confidence.SCANNER_REPORTED,
+        # Provenance : la probe doit tester le service que le rapport nomme.
+        # Sans cette clé, la probe TLS d'un hôte 8081/8443 négociait sur le 8443
+        # et le rapport affichait la preuve sous le service HTTP en clair.
+        service=hyp.service_key,
     )
 
 

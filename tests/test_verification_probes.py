@@ -24,8 +24,10 @@ from modules import verification_probes as vp
 from modules.verification_probes import (
     AdminSurfaceProbe,
     CookieFlagsProbe,
+    DirectoryListingProbe,
     SecretExposureProbe,
     SecurityHeadersProbe,
+    TlsConfigProbe,
     VersionDisclosureProbe,
     default_verification_probes,
 )
@@ -97,8 +99,11 @@ class TestApplicability:
 
     def test_all_default_probes_are_read_only(self):
         probes = default_verification_probes()
-        assert len(probes) == 5
-        assert len({p.name for p in probes}) == 5, "chaque probe doit avoir un nom unique"
+        # Le compte exact n'est pas ce qui protège : ce sont l'unicité des noms et
+        # le fait qu'aucune probe ne soit sensible. On vérifie donc les invariants,
+        # et seulement ensuite que le registre n'est pas vide.
+        assert probes, "le registre de probes ne peut pas être vide"
+        assert len({p.name for p in probes}) == len(probes), "chaque probe doit avoir un nom unique"
         for probe in probes:
             assert probe.risk is Risk.SAFE, f"{probe.name} n'est pas en lecture seule"
 
@@ -106,6 +111,173 @@ class TestApplicability:
 # --------------------------------------------------------------------------- #
 # Verdicts
 # --------------------------------------------------------------------------- #
+class TestDirectoryListing:
+    def test_listing_signature_is_confirmed(self, monkeypatch):
+        install(monkeypatch, body="<title>Index of /backup</title>")
+
+        result = DirectoryListingProbe().run(hypothesis("Listing de répertoire activé"),
+                                             make_ctx(), lab_scope())
+
+        assert result.outcome is ProbeOutcome.SUPPORTS
+        assert result.new_confidence is Confidence.CONFIRMED
+        assert "index automatique" in result.evidence
+
+    def test_python_style_listing_is_also_confirmed(self, monkeypatch):
+        # Le serveur de test de Python écrit « Directory listing for / » : ne
+        # reconnaître qu'« Index of / » aurait raté ce cas en validation réelle.
+        install(monkeypatch, body="<title>Directory listing for /</title>")
+
+        result = DirectoryListingProbe().run(hypothesis("Listing de répertoire activé"),
+                                             make_ctx(), lab_scope())
+
+        assert result.outcome is ProbeOutcome.SUPPORTS
+
+    def test_iis_denial_page_is_not_a_listing(self, monkeypatch):
+        # IIS répond « Directory Listing Denied » : le message ressemble à un
+        # listing mais signifie exactement l'inverse.
+        install(monkeypatch, body="<h1>Directory Listing Denied</h1>")
+
+        result = DirectoryListingProbe().run(hypothesis("Listing de répertoire activé"),
+                                             make_ctx(), lab_scope())
+
+        assert result.outcome is ProbeOutcome.REFUTES
+
+    def test_a_page_without_signature_refutes_the_finding(self, monkeypatch):
+        # « des liens vers des fichiers » n'est pas un listing : c'est exactement
+        # le faux positif que cette probe doit écarter.
+        install(monkeypatch, body="<html><a href='/a.txt'>a</a></html>")
+
+        result = DirectoryListingProbe().run(hypothesis("Listing de répertoire activé"),
+                                             make_ctx(), lab_scope())
+
+        assert result.outcome is ProbeOutcome.REFUTES
+        assert "index automatique" in result.evidence
+
+    def test_nothing_answering_is_inconclusive(self, monkeypatch):
+        def boom(scope, url, **kwargs):
+            raise vp.NetworkError("connexion refusée")
+
+        monkeypatch.setattr(vp, "scoped_request", boom)
+
+        result = DirectoryListingProbe().run(hypothesis("Listing de répertoire activé"),
+                                             make_ctx(), lab_scope())
+
+        assert result.outcome is ProbeOutcome.INCONCLUSIVE
+
+    def test_it_ignores_an_unrelated_hypothesis(self):
+        probe = DirectoryListingProbe()
+
+        assert probe.applies_to(hypothesis("En-têtes de sécurité HTTP manquants")) is False
+        assert probe.applies_to(hypothesis("Listing de répertoire activé")) is True
+
+
+class TestTlsConfig:
+    def _ctx_with_tls(self) -> Context:
+        ctx = make_ctx()
+        ctx.add_host(HOST).services.append(Service(host=HOST, port=8443, name="https"))
+        return ctx
+
+    def _scope(self) -> Scope:
+        return Scope(networks=[ipaddress.ip_network("10.10.10.0/24")], allowed_ports={8080, 8443})
+
+    def test_legacy_version_accepted_is_confirmed(self, monkeypatch):
+        def fake(host, port, version=None):
+            return ("TLSv1", "AES128-SHA") if version else ("TLSv1.3", "TLS_AES_256_GCM_SHA384")
+
+        monkeypatch.setattr(TlsConfigProbe, "_handshake", lambda self, h, p, v=None: fake(h, p, v))
+
+        result = TlsConfigProbe().run(hypothesis("Configuration TLS faible"),
+                                      self._ctx_with_tls(), self._scope())
+
+        assert result.outcome is ProbeOutcome.SUPPORTS
+        assert "TLS 1.0" in result.evidence
+
+    def test_server_refusal_refutes_the_finding(self, monkeypatch):
+        import ssl as _ssl
+
+        def fake(self, host, port, version=None):
+            if version:
+                raise _ssl.SSLError("[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred")
+            return "TLSv1.3", "TLS_AES_256_GCM_SHA384"
+
+        monkeypatch.setattr(TlsConfigProbe, "_handshake", fake)
+
+        result = TlsConfigProbe().run(hypothesis("Configuration TLS faible"),
+                                      self._ctx_with_tls(), self._scope())
+
+        assert result.outcome is ProbeOutcome.REFUTES
+        assert "refusés par le serveur" in result.evidence
+
+    def test_a_local_refusal_does_not_clear_the_server(self, monkeypatch):
+        # Si c'est *notre* OpenSSL qui refuse TLS 1.0, la cible n'est pas testée :
+        # la déclarer « conforme » serait une conclusion inventée.
+        import ssl as _ssl
+
+        def fake(self, host, port, version=None):
+            if version:
+                raise _ssl.SSLError("[SSL: NO_PROTOCOLS_AVAILABLE] no protocols available")
+            return "TLSv1.3", "TLS_AES_256_GCM_SHA384"
+
+        monkeypatch.setattr(TlsConfigProbe, "_handshake", fake)
+
+        result = TlsConfigProbe().run(hypothesis("Configuration TLS faible"),
+                                      self._ctx_with_tls(), self._scope())
+
+        assert result.outcome is ProbeOutcome.INCONCLUSIVE
+        assert "pas disculpé" in result.note
+
+    def test_weak_cipher_alone_is_enough(self, monkeypatch):
+        import ssl as _ssl
+
+        def fake(self, host, port, version=None):
+            if version:
+                raise _ssl.SSLError("handshake failure")
+            return "TLSv1.2", "DES-CBC3-SHA"
+
+        monkeypatch.setattr(TlsConfigProbe, "_handshake", fake)
+
+        result = TlsConfigProbe().run(hypothesis("Configuration TLS faible"),
+                                      self._ctx_with_tls(), self._scope())
+
+        assert result.outcome is ProbeOutcome.SUPPORTS
+        assert "DES-CBC3" in result.evidence  # 3DES tel que nommé par OpenSSL
+
+    def test_unreachable_service_is_blocked_not_conclusive(self, monkeypatch):
+        def fake(self, host, port, version=None):
+            raise ConnectionRefusedError("refusé")
+
+        monkeypatch.setattr(TlsConfigProbe, "_handshake", fake)
+
+        result = TlsConfigProbe().run(hypothesis("Configuration TLS faible"),
+                                      self._ctx_with_tls(), self._scope())
+
+        assert result.outcome is ProbeOutcome.BLOCKED
+
+    def test_it_requires_a_tls_service(self):
+        probe = TlsConfigProbe()
+
+        # HTTP seul : la probe n'a rien à négocier et ne doit pas s'appliquer.
+        assert probe.preconditions_met(hypothesis("Configuration TLS faible"), make_ctx()) is False
+        assert probe.preconditions_met(
+            hypothesis("Configuration TLS faible"), self._ctx_with_tls()
+        ) is True
+
+    def test_out_of_scope_port_is_refused(self, monkeypatch):
+        from core.scope import ScopeViolation
+
+        monkeypatch.setattr(
+            TlsConfigProbe, "_handshake",
+            lambda self, h, p, v=None: ("TLSv1.3", "TLS_AES_256_GCM_SHA384"),
+        )
+
+        with pytest.raises(ScopeViolation):
+            TlsConfigProbe().run(
+                hypothesis("Configuration TLS faible"),
+                self._ctx_with_tls(),
+                Scope(networks=[ipaddress.ip_network("10.10.10.0/24")], allowed_ports={8080}),
+            )
+
+
 class TestSecurityHeaders:
     def test_missing_headers_are_confirmed(self, monkeypatch):
         install(monkeypatch, headers={"Server": "Apache/2.4.25"})

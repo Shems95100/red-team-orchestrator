@@ -152,6 +152,12 @@ class Hypothesis:
     closed_reason: StopReason | None = None
     evidence: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    #: Service exact visé (``"10.0.0.5:8443/tcp"``) lorsque l'hypothèse vient
+    #: du raisonneur, qui raisonne service par service. Vide = « n'importe quel
+    #: service de l'hôte », comportement historique des probes écrites à la main.
+    #: Sans ce champ, une probe pouvait tester le port 8443 et le rapport
+    #: l'afficher sur le 8081 : la preuve existait, la provenance était fausse.
+    service: str = ""
 
     def add_evidence(self, text: str) -> None:
         self.evidence.append(redact(text))
@@ -167,6 +173,7 @@ class Hypothesis:
             "preconditions": list(self.preconditions),
             "parent_id": self.parent_id,
             "depth": self.depth,
+            "service": self.service,
             "open": self.open,
             "closed_reason": self.closed_reason.value if self.closed_reason else None,
             "evidence": list(self.evidence),

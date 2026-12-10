@@ -358,6 +358,22 @@ mauvaise hypothèse est pire que pas de preuve. Ce que la boucle ne peut pas
 tester est listé comme non vérifiable, et un service qui ne répond pas est
 abandonné au lieu d'être martelé.
 
+Les sept probes livrées sont toutes en **lecture seule** : en-têtes de sécurité,
+divulgation de version, attributs de cookie, surface d'administration, secrets
+exposés, listing de répertoire et configuration TLS. Les deux dernières ont été
+validées contre de vrais serveurs locaux, dans les deux sens : un serveur qui
+liste son répertoire est confirmé, un serveur qui ne le liste pas écarte le
+constat ; un serveur limité à TLS 1.2+ est déclaré conforme, un serveur qui
+accepte encore TLS 1.0 est signalé. Le cas « le refus vient de ma bibliothèque
+TLS, pas de la cible » est traité à part : il produit « non testé », jamais
+« conforme ».
+
+Chaque probe est en outre liée au **service exact** de l'hypothèse, pas au
+premier service venu de l'hôte : sur une machine qui expose du HTTP en clair
+sur 8081 et du TLS sur 8443, la preuve TLS est rapportée sur le 8443 et aucune
+hypothèse TLS n'est créée pour le service en clair. Sans ce lien, la preuve
+restait vraie mais son port était faux — donc irreproductible pour le lecteur.
+
 Le rapport contient aussi une **calibration** : la probabilité annoncée avant
 tout test est confrontée à ce que la mission a réellement conclu, bande par
 bande. Un outil qui annonce 90 % et se confirme une fois sur deux doit le dire
@@ -427,12 +443,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 679 tests, aucun accès réseau
+python -m pytest -q                     # 697 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **679 tests** passent en moins de 15 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **697 tests** passent en moins de 19 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -632,5 +648,6 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Exécution parallèle bornée multi-cibles (ordre d'application stable, `ghost` séquentiel)
 - [x] Règles de détection Sigma exportées avec technique ATT&CK, contre-mesures MITRE D3FEND, faux positifs et angle mort
 - [x] Boucle adaptative : le plan de vérification est réellement exécuté (lecture seule) et les probabilités sont révisées par les preuves recueillies
+- [x] Provenance des preuves : chaque probe vise le service exact de l'hypothèse — aucune preuve TLS n'est plus attribuée à un port en clair
 - [x] Calibration des probabilités annoncées (Brier, ECE, intervalle de Wilson, refus de conclure sur petit échantillon)
 - [ ] Tableau de bord web (FastAPI + HTMX)

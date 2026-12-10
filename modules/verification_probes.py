@@ -23,7 +23,10 @@ CVE. Une bannière n'est pas une preuve d'exploitation, et le code le dit.
 
 from __future__ import annotations
 
+import contextlib
 import re
+import socket
+import ssl
 
 from core.context import Context, Service
 from core.investigation import (
@@ -35,6 +38,7 @@ from core.investigation import (
     ProbeResult,
     Risk,
 )
+from core.knowledge import speaks_tls
 from core.net import HttpResponse, NetworkError, scoped_request
 from core.scope import Scope, ScopeViolation, guard
 from modules.osint import detect_secrets
@@ -51,10 +55,28 @@ WEB_PORTS = (80, 443, 8080, 8443)
 MAX_BODY_BYTES = 64 * 1024
 
 
-def web_service_for(ctx: Context, host: str) -> Service | None:
-    """Premier service web connu pour cet hôte, ou ``None``."""
+def hypothesis_service(hyp: Hypothesis) -> str:
+    """Clé du service exact visé par l'hypothèse (``""`` si non précisée).
+
+    Toutes les probes ne reçoivent pas une hypothèse du raisonneur : les tests
+    et les appels directs peuvent en fournir une sans service. On tolère donc
+    l'absence de l'attribut plutôt que d'imposer un modèle unique.
+    """
+    return getattr(hyp, "service", "") or ""
+
+
+def web_service_for(ctx: Context, host: str, service_key: str = "") -> Service | None:
+    """Service web visé par l'hypothèse, ou premier service web de l'hôte.
+
+    ``service_key`` (``"10.0.0.5:8081/tcp"``) fixe la **provenance** : quand le
+    raisonneur raisonne service par service, la probe doit tester ce service-là.
+    Sans cette clé, une hypothèse portant sur le 8081 pouvait être vérifiée sur
+    le 443 (ou l'inverse) et le rapport attribuait la preuve au mauvais port.
+    """
     for service in ctx.all_services():
         if service.host != host:
+            continue
+        if service_key and service.key() != service_key:
             continue
         if service.name in WEB_SERVICE_NAMES or service.port in WEB_PORTS:
             return service
@@ -90,12 +112,16 @@ class WebVerificationProbe(Probe):
             return False
         return not self.keywords or any(word in title for word in self.keywords)
 
+    def _service(self, hyp: Hypothesis, ctx: Context) -> Service | None:
+        """Service web exact visé par l'hypothèse (provenance du constat)."""
+        return web_service_for(ctx, hyp.target, hypothesis_service(hyp))
+
     def preconditions_met(self, hyp: Hypothesis, ctx: Context) -> bool:
-        return web_service_for(ctx, hyp.target) is not None
+        return self._service(hyp, ctx) is not None
 
     def _get(self, hyp: Hypothesis, ctx: Context, scope: Scope, url: str) -> HttpResponse:
         """GET dans le périmètre, sur le **port découvert** (jamais un port par défaut)."""
-        service = web_service_for(ctx, hyp.target)
+        service = self._service(hyp, ctx)
         if service is None:
             raise ScopeViolation(f"aucun service web connu pour {hyp.target}")
         guard(scope, service.host, port=service.port)
@@ -122,7 +148,7 @@ class SecurityHeadersProbe(WebVerificationProbe):
     vuln_types = {"web-probe"}
 
     def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
-        service = web_service_for(ctx, hyp.target)
+        service = self._service(hyp, ctx)
         if service is None:  # pragma: no cover - garanti par preconditions_met
             return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service web")
         url = web_base_url(service) + "/"
@@ -169,7 +195,7 @@ class VersionDisclosureProbe(WebVerificationProbe):
     vuln_types = {"web-probe", "http-enum"}
 
     def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
-        service = web_service_for(ctx, hyp.target)
+        service = self._service(hyp, ctx)
         if service is None:  # pragma: no cover
             return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service web")
         url = web_base_url(service) + "/"
@@ -208,7 +234,7 @@ class CookieFlagsProbe(WebVerificationProbe):
     vuln_types = {"web-probe"}
 
     def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
-        service = web_service_for(ctx, hyp.target)
+        service = self._service(hyp, ctx)
         if service is None:  # pragma: no cover
             return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service web")
         url = web_base_url(service) + "/"
@@ -263,7 +289,7 @@ class AdminSurfaceProbe(WebVerificationProbe):
     vuln_types = {"web-probe"}
 
     def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
-        service = web_service_for(ctx, hyp.target)
+        service = self._service(hyp, ctx)
         if service is None:  # pragma: no cover
             return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service web")
         base = web_base_url(service)
@@ -317,7 +343,7 @@ class SecretExposureProbe(WebVerificationProbe):
     vuln_types = {"osint", "web-probe"}
 
     def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
-        service = web_service_for(ctx, hyp.target)
+        service = self._service(hyp, ctx)
         if service is None:  # pragma: no cover
             return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service web")
         url = web_base_url(service) + "/"
@@ -345,6 +371,253 @@ class SecretExposureProbe(WebVerificationProbe):
         )
 
 
+# --------------------------------------------------------------------------- #
+# 6. Listing de répertoire
+# --------------------------------------------------------------------------- #
+#: Répertoires testés quand l'hypothèse ne nomme pas le chemin en cause. Liste
+#: volontairement courte : chaque entrée est une requête de plus sur la cible, et
+#: un index automatique se trouve rarement au-delà de ces emplacements classiques.
+LISTING_PATHS = ("/", "/backup/", "/uploads/", "/files/", "/images/")
+
+#: Signatures d'un index réellement généré par le serveur. Volontairement
+#: strictes : « des liens vers des fichiers » n'est pas un listing, et confondre
+#: les deux est exactement le faux positif que cette probe doit trancher.
+#: ``index of /`` couvre Apache, nginx et lighttpd ; ``directory listing for``
+#: couvre le serveur de test de Python et plusieurs appliances.
+LISTING_SIGNATURES = ("index of /", "directory listing for")
+
+#: Page de refus d'IIS : elle *ressemble* à un listing mais signifie l'inverse.
+#: La confondre avec un index activé produirait un faux positif critique.
+LISTING_REFUSED = ("directory listing denied",)
+
+
+class DirectoryListingProbe(WebVerificationProbe):
+    """Vérifie qu'un répertoire rend réellement un index automatique.
+
+    Le module d'énumération peut signaler un « listing » sur la seule présence
+    de liens : c'est un indice, pas une preuve. Ici on cherche la signature du
+    serveur dans le corps de la réponse — un 200 sans cette signature **écarte**
+    le constat au lieu de le laisser dans le livrable.
+    """
+
+    name = "verify-directory-listing"
+    keywords = ("listing", "répertoire", "repertoire", "répertoires", "index of")
+    vuln_types = {"web-probe", "http-enum"}
+
+    def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
+        service = self._service(hyp, ctx)
+        if service is None:  # pragma: no cover - garanti par preconditions_met
+            return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service web")
+        base = web_base_url(service)
+
+        listed: list[str] = []
+        answered: list[str] = []
+        for path in LISTING_PATHS:
+            url = base + path
+            try:
+                response = self._get(hyp, ctx, scope, url)
+            except NetworkError:
+                continue
+            if response.status != 200:
+                continue
+            answered.append(path)
+            body = response.text.lower()
+            has_index = any(signature in body for signature in LISTING_SIGNATURES)
+            refused = any(denial in body for denial in LISTING_REFUSED)
+            if has_index and not refused:
+                listed.append(path)
+
+        if listed:
+            return ProbeResult(
+                ProbeOutcome.SUPPORTS,
+                new_confidence=Confidence.CONFIRMED,
+                impact=ImpactStatus.THEORETICAL,
+                evidence=(
+                    f"GET {base}{listed[0]} -> HTTP 200 avec un index automatique : le "
+                    "contenu du répertoire est listé sans authentification"
+                ),
+            )
+        if answered:
+            return ProbeResult(
+                ProbeOutcome.REFUTES,
+                evidence=(
+                    f"{len(answered)} répertoire(s) répondent 200 sur {base} sans index "
+                    "automatique détecté"
+                ),
+                note="Le listing supposé n'est pas reproduit : indice écarté.",
+            )
+        return ProbeResult(
+            ProbeOutcome.INCONCLUSIVE,
+            note=f"Aucun des {len(LISTING_PATHS)} répertoires testés ne répond 200.",
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 7. Configuration TLS
+# --------------------------------------------------------------------------- #
+#: Suites considérées comme faibles : cassables ou sans confidentialité réelle.
+#:
+#: ``DES-CBC3`` est le nom OpenSSL du 3DES : sans lui, un serveur qui n'offre que
+#: du triple-DES aurait été déclaré conforme sur la seule base de son numéro de
+#: version TLS. ``DES_`` vise le DES simple, sous sa forme soulignée.
+WEAK_CIPHER_TOKENS = ("RC4", "3DES", "DES-CBC3", "DES_", "NULL", "EXPORT")
+
+#: Versions héritées à tester. TLS 1.0/1.1 sont dépréciés (RFC 8996).
+LEGACY_TLS_VERSIONS = (("TLS 1.0", "TLSv1"), ("TLS 1.1", "TLSv1_1"))
+
+
+def tls_service_for(ctx: Context, host: str, service_key: str = "") -> Service | None:
+    """Service TLS visé par l'hypothèse, ou premier service TLS de l'hôte.
+
+    On ne réutilise pas ``web_service_for`` : sur un hôte qui écoute à la fois
+    en HTTP (80) et en HTTPS (443), il rendrait le port 80 et la probe TLS
+    conclurait à tort que la cible ne parle pas TLS.
+
+    ``service_key`` verrouille la provenance : la probe négocie sur le port de
+    l'hypothèse, et non sur « le premier service TLS de l'hôte ». C'est ce qui a
+    corrigé un constat observé où la preuve TLS du 8443 était rapportée sur le
+    8081, en HTTP clair.
+    """
+    for service in ctx.all_services():
+        if service.host != host:
+            continue
+        if service_key and service.key() != service_key:
+            continue
+        if speaks_tls(service):
+            return service
+    return None
+
+
+class TlsConfigProbe(WebVerificationProbe):
+    """Mesure la configuration TLS réelle : versions acceptées, suite négociée.
+
+    La probe ne fait qu'une **négociation** : aucune requête HTTP, aucune donnée
+    applicative échangée, aucun certificat présenté au nom d'un tiers. C'est ce
+    qui la maintient en lecture seule.
+
+    Point d'honnêteté central : si la bibliothèque TLS locale refuse de parler
+    TLS 1.0/1.1, ce refus est **local** et ne dit rien du serveur. Le distinguer
+    d'un refus serveur évite de déclarer « cible durcie » une cible qu'on n'a
+    pas pu tester.
+    """
+
+    name = "verify-tls-config"
+    keywords = ("tls", "ssl", "chiffrement", "cipher", "suite", "certificat")
+    vuln_types = {"web-probe", "ssl", "tls"}
+    timeout = 6.0
+
+    def _service(self, hyp: Hypothesis, ctx: Context) -> Service | None:
+        """Service TLS exact visé par l'hypothèse (provenance de la preuve)."""
+        return tls_service_for(ctx, hyp.target, hypothesis_service(hyp))
+
+    def preconditions_met(self, hyp: Hypothesis, ctx: Context) -> bool:
+        return self._service(hyp, ctx) is not None
+
+    def _handshake(self, host: str, port: int, version: str | None = None) -> tuple[str, str]:
+        """Négocie une session TLS et rend ``(version, suite)`` négociées.
+
+        Lève l'exception d'origine si la négociation échoue : l'appelant décide
+        s'il s'agit d'un refus du serveur ou d'une impossibilité locale.
+        """
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # On mesure la configuration du serveur, pas la validité de sa chaîne de
+        # confiance : cette vérification-là est une autre hypothèse.
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        if version is not None:
+            chosen = getattr(ssl.TLSVersion, version)
+            context.minimum_version = chosen
+            context.maximum_version = chosen
+            # OpenSSL 3 refuse les protocoles hérités au niveau de sécurité par
+            # défaut : sans ce réglage, « refusé par le client » serait confondu
+            # avec « refusé par le serveur ».
+            with contextlib.suppress(ssl.SSLError):
+                context.set_ciphers("DEFAULT@SECLEVEL=0")
+        with (
+            socket.create_connection((host, port), timeout=self.timeout) as raw,
+            context.wrap_socket(raw, server_hostname=host) as session,
+        ):
+            cipher = session.cipher()
+            return session.version() or "", (cipher[0] if cipher else "")
+
+    @staticmethod
+    def _refused_locally(exc: Exception) -> bool:
+        """Vrai si c'est *notre* bibliothèque qui refuse, pas le serveur."""
+        text = str(exc).upper()
+        return any(
+            token in text
+            for token in (
+                "NO_PROTOCOLS_AVAILABLE",
+                "UNSUPPORTED_PROTOCOL",
+                "NO CIPHER",
+                "NO_CIPHERS_AVAILABLE",
+            )
+        )
+
+    def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
+        service = self._service(hyp, ctx)
+        if service is None:  # pragma: no cover - garanti par preconditions_met
+            return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service TLS connu")
+
+        guard(scope, service.host, port=service.port)
+        target = service.key()
+        try:
+            version, cipher = self._handshake(service.host, service.port)
+        except (OSError, ssl.SSLError) as exc:
+            return ProbeResult(
+                ProbeOutcome.BLOCKED,
+                note=f"Négociation TLS impossible sur {target} : {type(exc).__name__}",
+            )
+
+        accepted: list[str] = []
+        untested: list[str] = []
+        for label, constant in LEGACY_TLS_VERSIONS:
+            try:
+                self._handshake(service.host, service.port, constant)
+            except (OSError, ssl.SSLError, AttributeError) as exc:
+                if isinstance(exc, AttributeError) or self._refused_locally(exc):
+                    untested.append(label)
+                continue
+            accepted.append(label)
+
+        weak_cipher = next(
+            (token for token in WEAK_CIPHER_TOKENS if token in cipher.upper()), ""
+        )
+        baseline = f"TLS sur {target} : {version or 'version inconnue'} négocié"
+        if cipher:
+            baseline += f", suite {cipher}"
+
+        if accepted or weak_cipher:
+            details: list[str] = []
+            if accepted:
+                details.append(f"versions héritées acceptées : {', '.join(accepted)}")
+            if weak_cipher:
+                details.append(f"suite faible négociée ({weak_cipher})")
+            return ProbeResult(
+                ProbeOutcome.SUPPORTS,
+                new_confidence=Confidence.CONFIRMED,
+                impact=ImpactStatus.THEORETICAL,
+                evidence=f"{baseline} ; " + " ; ".join(details),
+            )
+
+        if untested:
+            return ProbeResult(
+                ProbeOutcome.INCONCLUSIVE,
+                evidence=baseline,
+                note=(
+                    f"{', '.join(untested)} n'ont pas pu être testées depuis ce poste "
+                    "(bibliothèque TLS locale) : le serveur n'est donc pas disculpé sur "
+                    "ces versions."
+                ),
+            )
+
+        return ProbeResult(
+            ProbeOutcome.REFUTES,
+            evidence=f"{baseline} ; TLS 1.0 et TLS 1.1 refusés par le serveur",
+            note="Configuration TLS conforme sur les versions testées.",
+        )
+
+
 def default_verification_probes() -> list[Probe]:
     """Probes enregistrées par défaut : toutes en lecture seule.
 
@@ -357,17 +630,22 @@ def default_verification_probes() -> list[Probe]:
         CookieFlagsProbe(),
         AdminSurfaceProbe(),
         SecretExposureProbe(),
+        DirectoryListingProbe(),
+        TlsConfigProbe(),
     ]
 
 
 __all__ = [
     "AdminSurfaceProbe",
     "CookieFlagsProbe",
+    "DirectoryListingProbe",
     "SecretExposureProbe",
     "SecurityHeadersProbe",
+    "TlsConfigProbe",
     "VersionDisclosureProbe",
     "WebVerificationProbe",
     "default_verification_probes",
+    "tls_service_for",
     "web_base_url",
     "web_service_for",
 ]
