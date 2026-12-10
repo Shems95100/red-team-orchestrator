@@ -443,12 +443,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 697 tests, aucun accès réseau
+python -m pytest -q                     # 699 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **697 tests** passent en moins de 19 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **699 tests** passent en moins de 19 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).

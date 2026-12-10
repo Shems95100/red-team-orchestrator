@@ -23,6 +23,7 @@ from core.context import Context, Service
 from core.investigation import Probe, ProbeOutcome, ProbeResult, Risk
 from core.knowledge import hypotheses_for, speaks_tls
 from core.reasoning import reason
+from core.reporting import plan_rows, plan_target
 from core.scope import Scope
 from modules.verification_probes import tls_service_for, web_service_for
 
@@ -114,9 +115,35 @@ def test_adaptive_loop_never_labels_a_plain_http_service_as_tls() -> None:
         Service(host=HOST, port=8081, name="http"),
         Service(host=HOST, port=8443, name="https"),
     )
-    tls_hypotheses = [hyp for hyp in reason(ctx, SCOPE).hypotheses if hyp.key == TLS_KEY]
+    tls_hypotheses = [
+        hyp for hyp in reason(ctx, SCOPE).hypotheses if hyp.template.key == TLS_KEY
+    ]
     assert [hyp.service_key for hyp in tls_hypotheses] == [TLS_SERVICE]
 
     probe = RecordingTlsProbe()
     run_adaptive(ctx, SCOPE, [probe], mapping={TLS_KEY: probe.name})
     assert probe.services == [TLS_SERVICE]
+
+
+# --------------------------------------------------------------------------- #
+# 4. Le rapport affiche le port visé, pas seulement l'hôte
+# --------------------------------------------------------------------------- #
+def test_verification_plan_names_the_port() -> None:
+    ctx = context_with(
+        Service(host=HOST, port=443, name="https"),
+        Service(host=HOST, port=8443, name="https"),
+    )
+    ctx.reasoning = reason(ctx, SCOPE, budget=24)
+    rows = plan_rows(ctx)
+
+    tls_targets = {row["target"] for row in rows if "TLS" in row["action"]}
+    assert tls_targets == {f"{HOST} (443/tcp)", f"{HOST} (8443/tcp)"}
+    # Deux actions distinctes ne doivent plus produire deux lignes identiques.
+    pairs = [(row["target"], row["action"]) for row in rows]
+    assert len(set(pairs)) == len(pairs)
+
+
+def test_plan_target_falls_back_to_the_host() -> None:
+    assert plan_target(HOST, "") == HOST
+    assert plan_target(HOST, "autre:443/tcp") == HOST
+    assert plan_target(HOST, TLS_SERVICE) == f"{HOST} (8443/tcp)"

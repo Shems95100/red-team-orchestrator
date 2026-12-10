@@ -591,10 +591,25 @@ def plan_rows(ctx: Context, limit: int = 20) -> list[dict[str, Any]]:
             "phase": action.phase,
             "action": action.action,
             "host": action.host,
+            "target": plan_target(action.host, action.service_key),
             "expected": action.expected_value,
         }
         for action in result.plan[:limit]
     ]
+
+
+def plan_target(host: str, service_key: str) -> str:
+    """Cible exacte d'une action : « 127.0.0.1 (8443/tcp) ».
+
+    Le plan raisonne **par service**. Afficher seulement l'hôte produisait deux
+    lignes identiques pour deux ports différents (443 et 8443), ce qui se lit
+    comme un doublon de calcul et masque sur quel port la vérification porte.
+    """
+    prefix = f"{host}:"
+    if not service_key or not service_key.startswith(prefix):
+        return host
+    port = service_key.removeprefix(prefix).strip()
+    return f"{host} ({port})" if port else host
 
 
 def remediation_rows(ctx: Context) -> list[dict[str, Any]]:
@@ -937,7 +952,7 @@ def _decision_section(ctx: Context) -> list[str]:
         for action in plan:
             lines.append(
                 f"| {action['order']} | {md_text(action['phase'])} | "
-                f"{md_text(action['action'])} | `{md_text(action['host'])}` | "
+                f"{md_text(action['action'])} | `{md_text(action['target'])}` | "
                 f"{action['expected']:.2f} |"
             )
         lines.append("")
@@ -1425,6 +1440,7 @@ __all__ = [
     "one_line",
     "path_rows",
     "plan_rows",
+    "plan_target",
     "remediation_rows",
     "risk_rows",
     "service_provenance_label",

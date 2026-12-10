@@ -299,12 +299,17 @@ class PlannedAction:
     hypothesis_id: str
     expected_value: float
     reason: str
+    #: Service visé (``"10.0.0.5:8443/tcp"``). Le plan raisonne par service :
+    #: sans cette clé, deux actions sur le même hôte mais des ports différents
+    #: s'affichaient comme deux lignes identiques dans le rapport.
+    service_key: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "order": self.order,
             "phase": self.phase,
             "host": self.host,
+            "service": self.service_key,
             "action": self.action,
             "hypothesis": self.hypothesis_id,
             "expected_value": round(self.expected_value, 2),
@@ -685,6 +690,7 @@ def plan_actions(
             order=order,
             phase=PHASE_FOR_KIND.get(kind, "enum"),
             host=hyp.host,
+            service_key=hyp.service_key,
             action=hyp.template.check,
             hypothesis_id=hyp.id,
             expected_value=value,

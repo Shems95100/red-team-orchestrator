@@ -71,14 +71,17 @@ def test_markdown_surface_flags_imported_and_inferred_services(tmp_path) -> None
     out = reporting.generate(_ctx_mixed_provenance(), tmp_path / "r.md")
     text = out.read_text(encoding="utf-8")
 
-    imported = [ln for ln in text.splitlines() if "445/tcp" in ln]
+    # On vise la ligne de service elle-même : le port apparaît aussi dans le plan
+    # de vérification (« 127.0.0.1 (80/tcp) »), qui n'a rien à voir avec la
+    # provenance de la découverte.
+    imported = [ln for ln in text.splitlines() if ln.startswith("- `445/tcp`")]
     assert imported and "*importé d'un scanner, présence non revérifiée*" in imported[0]
 
-    inferred = [ln for ln in text.splitlines() if "25/tcp" in ln]
+    inferred = [ln for ln in text.splitlines() if ln.startswith("- `25/tcp`")]
     assert inferred and "*identifié par le seul numéro de port*" in inferred[0]
 
     # Un service sondé est un fait : aucune réserve ne vient alourdir sa ligne.
-    probed = [ln for ln in text.splitlines() if "80/tcp" in ln]
+    probed = [ln for ln in text.splitlines() if ln.startswith("- `80/tcp`")]
     assert probed == ["- `80/tcp` **http** Apache 2.4.49"]
 
 

@@ -273,7 +273,7 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
                 h.append(f"<tr><td>{action['order']}</td>"
                          f"<td>{escape(action['phase'])}</td>"
                          f"<td>{escape(action['action'])}</td>"
-                         f"<td><code>{escape(action['host'])}</code></td>"
+                         f"<td><code>{escape(action['target'])}</code></td>"
                          f"<td>{action['expected']:.2f}</td></tr>")
             h.append("</table>")
         if adaptive:

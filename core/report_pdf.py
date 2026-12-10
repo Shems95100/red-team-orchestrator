@@ -319,7 +319,7 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
                     (10, str(action["order"])),
                     (34, _clip(action["phase"], 22)),
                     (70, _clip(action["action"], 48)),
-                    (30, _clip(action["host"], 18)),
+                    (30, _clip(action["target"], 20)),
                     (26, f"{action['expected']:.2f}"),
                 ])
             pdf.ln(2)
