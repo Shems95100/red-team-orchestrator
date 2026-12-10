@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from core.adaptive import AdaptiveReport
 from core.attack import describe
 from core.calibration import CalibrationReport
 from core.calibration import build as build_calibration
@@ -632,6 +633,22 @@ def calibration_paragraphs(ctx: Context) -> list[str]:
     return calibration_summary_lines(report)
 
 
+def adaptive_paragraphs(ctx: Context) -> list[str]:
+    """Récit de la boucle « planifier, agir, réviser », pour les quatre formats."""
+    report = getattr(ctx, "adaptive", None)
+    if not isinstance(report, AdaptiveReport):
+        return []
+    return report.summary_lines()
+
+
+def adaptive_rows(ctx: Context) -> list[dict[str, Any]]:
+    """Vérifications réellement menées par la boucle adaptative."""
+    report = getattr(ctx, "adaptive", None)
+    if not isinstance(report, AdaptiveReport):
+        return []
+    return [step.as_dict() for step in report.steps]
+
+
 def detection_rows(ctx: Context) -> list[dict[str, Any]]:
     """Règles de détection retenues : une seule vue pour les quatre formats."""
     plan = getattr(ctx, "detection", None)
@@ -924,6 +941,26 @@ def _decision_section(ctx: Context) -> list[str]:
                 f"{action['expected']:.2f} |"
             )
         lines.append("")
+
+    adaptive = adaptive_paragraphs(ctx)
+    if adaptive:
+        lines.append("### Boucle adaptative : ce que le moteur a appris en agissant")
+        lines.append("")
+        for paragraph in adaptive:
+            lines.append(f"- {md_text(paragraph)}")
+        lines.append("")
+        verifications = adaptive_rows(ctx)
+        if verifications:
+            lines.append("| Tour | Cible | Hypothèse | Vérification | Verdict | Probabilité |")
+            lines.append("|---:|---|---|---|---|---:|")
+            for row in verifications:
+                lines.append(
+                    f"| {row['round']} | `{md_text(row['target'])}` | "
+                    f"{md_text(row['title'])} | {md_text(row['check'])} | "
+                    f"{md_text(row['outcome_label'])} | "
+                    f"{row['probability_before']:.2f} -> {row['probability_after']:.2f} |"
+                )
+            lines.append("")
     return lines
 
 
@@ -1311,6 +1348,11 @@ def generate_json(ctx: Context, out_path: str | Path, stealth_name: str | None =
             if isinstance(getattr(ctx, "detection", None), DetectionPlan)
             else None
         ),
+        "adaptive": (
+            getattr(ctx, "adaptive", None).as_dict()
+            if isinstance(getattr(ctx, "adaptive", None), AdaptiveReport)
+            else None
+        ),
         "reasoning": reasoning.as_dict() if isinstance(reasoning, ReasoningResult) else None,
         "attack_paths": path_rows(ctx),
         "collection_limitations": list(ctx.limitations),
@@ -1360,6 +1402,8 @@ __all__ = [
     "SEV_LABEL",
     "SEV_ORDER",
     "STOP_REASON_LABEL",
+    "adaptive_paragraphs",
+    "adaptive_rows",
     "attack_step_parts",
     "calibration_paragraphs",
     "decision_paragraphs",

@@ -30,6 +30,8 @@ from core.reporting import (
     _finding_steps,
     _risk_score,
     _service_provenance,
+    adaptive_paragraphs,
+    adaptive_rows,
     attack_step_parts,
     calibration_paragraphs,
     decision_paragraphs,
@@ -321,6 +323,31 @@ def generate_pdf(ctx: Context, out_path: str | Path, stealth_name: str | None = 
                     (26, f"{action['expected']:.2f}"),
                 ])
             pdf.ln(2)
+        # Boucle adaptative : ce que le plan a réellement produit comme preuves.
+        adaptive = adaptive_paragraphs(ctx)
+        if adaptive:
+            pdf.set_font("Helvetica", "B", 10)
+            _mc(pdf, 6, _latin1("Boucle adaptative : ce que le moteur a appris"))
+            pdf.set_font("Helvetica", "", 9)
+            for line in adaptive:
+                _mc(pdf, 4, _latin1(f"- {line}"))
+            pdf.ln(1)
+            verifications = adaptive_rows(ctx)
+            if verifications:
+                pdf.set_font("Helvetica", "B", 8)
+                _row(pdf, [(10, "Tour"), (28, "Cible"), (42, "Hypothese"),
+                           (38, "Verification"), (28, "Verdict"), (24, "Prob.")])
+                pdf.set_font("Helvetica", "", 8)
+                for row in verifications:
+                    _row(pdf, [
+                        (10, str(row["round"])),
+                        (28, _clip(row["target"], 20)),
+                        (42, _clip(row["title"], 29)),
+                        (38, _clip(row["check"], 26)),
+                        (28, _clip(row["outcome_label"], 20)),
+                        (24, f"{row['probability_before']:.2f} -> {row['probability_after']:.2f}"),
+                    ])
+                pdf.ln(2)
 
     # 4. Deroulement de la mission (borne, et tronçature dite explicitement)
     if ctx.timeline:

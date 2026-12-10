@@ -27,6 +27,7 @@ from core.engine import Engine
 from core.exploit_policy import ExploitPolicy
 from core.scope import Scope
 from core.stealth import get_profile
+from modules.adaptive_loop import AdaptiveLoop
 from modules.ai_planner import AiPlanner
 from modules.audit_notice import AuditNotice
 from modules.base import Module
@@ -201,6 +202,10 @@ def build_modules(
         ),
         CveLookup(api_key=nvd_key, settings=settings),  # phase vuln (NVD à jour)
         InvestigationModule(),                 # phase vuln : confirme les findings (anti-faux-positif)
+        AdaptiveLoop(                          # phase vuln : exécute le plan (lecture seule)
+            max_rounds=settings.adaptive_rounds,
+            budget=settings.adaptive_budget,
+        ),
         DefaultCredsHTTP(stealth=stealth),     # phase exploit (exemple / template)
         WebInjection(stealth=stealth),         # phase exploit (SQLi/XSS prouvées)
         CommandInjection(stealth=stealth),     # phase exploit (RCE prouvée par jeton echo)

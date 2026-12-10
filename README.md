@@ -62,7 +62,7 @@ flowchart TD
     subgraph Phases
         R[recon<br/>Nmap · OSINT]
         E[enum<br/>HTTP · WebProbe · SMB · AD · WinRM]
-        V[vuln<br/>AiPlanner · NVD · Investigation]
+        V[vuln<br/>AiPlanner · NVD · Investigation · Adaptive]
         X[exploit<br/>creds par défaut · injections<br/>SSH · Web]
         P[post<br/>constats non destructifs]
         REP[report<br/>MD · JSON · HTML · PDF]
@@ -71,6 +71,8 @@ flowchart TD
     ENGINE --> R --> E --> V --> X --> P --> REP
 
     V --> BRAIN[core/reasoning.py<br/>hypothèses bayésiennes<br/>chemins d'attaque<br/>plan de vérification]
+    V --> LOOP[core/adaptive.py<br/>plan exécuté en<br/>lecture seule<br/>probabilités révisées]
+    LOOP --> BRAIN
     X --> SESS[core/session.py<br/>session réutilisable<br/>après authentification]
     SESS --> E
     REP --> DEDUP[core/dedup.py<br/>fusion par cause racine]
@@ -108,6 +110,7 @@ dans le rapport : sans elle, le module ne produit rien plutôt que de deviner.
 | vuln | `AiPlanner` | Hypothèses, chemins d'attaque et plan de vérification déduits de l'observé | Rien d'inventé : tout part d'un fait |
 | vuln | `CveLookup` | Matching CVE réel via l'API NVD (clé en variable d'environnement) | Produit + version observés |
 | vuln | `InvestigationModule` | Confirme ou **réfute** un finding (anti-faux-positif) | Nouvelle requête dédiée |
+| vuln | `AdaptiveLoop` | Exécute le plan de vérification (probes en lecture seule) et révise les probabilités | Requêtes `GET` ciblées, bornées par `adaptive_budget` |
 | exploit | `DefaultCredsHTTP` | Identifiants par défaut, puis session réutilisable pour tester derrière le login | Authentification réussie |
 | exploit | `WebInjection` | SQLi (erreur, UNION, booléenne à l'aveugle) et XSS réfléchie | Marqueur extrait ou différentiel stable |
 | exploit | `CommandInjection` | RCE prouvée par `echo <marqueur>` + rebond temporel, avec contrôle négatif | Marqueur unique ou délai |
@@ -345,6 +348,16 @@ reconstruit rien à partir du Markdown, il est rendu depuis les mêmes vues — 
 test relit le PDF produit (`pypdf`) pour vérifier qu'aucune section ne manque,
 car c'est le document remis au client.
 
+Le raisonneur ne se contente pas de **proposer** un plan : `core/adaptive.py`
+l'exécute. Les vérifications dont une probe en lecture seule existe sont jouées,
+leur verdict devient une preuve signée, puis le moteur re-raisonne et reclasse —
+jusqu'à ce que plus rien ne bouge. La table de correspondance entre une
+hypothèse et la probe qui peut la trancher est explicite : une vérification
+d'en-têtes ne dit rien d'un listing de répertoire, et une preuve attribuée à la
+mauvaise hypothèse est pire que pas de preuve. Ce que la boucle ne peut pas
+tester est listé comme non vérifiable, et un service qui ne répond pas est
+abandonné au lieu d'être martelé.
+
 Le rapport contient aussi une **calibration** : la probabilité annoncée avant
 tout test est confrontée à ce que la mission a réellement conclu, bande par
 bande. Un outil qui annonce 90 % et se confirme une fois sur deux doit le dire
@@ -414,12 +427,12 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 660 tests, aucun accès réseau
+python -m pytest -q                     # 679 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **660 tests** passent en moins de 10 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **679 tests** passent en moins de 15 secondes ; Nmap, le NVD et `smbclient` sont simulés.
 - **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
@@ -618,5 +631,6 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Connecteur **OpenVAS/GVM** (format `get_reports_response`, `--import-scan`)
 - [x] Exécution parallèle bornée multi-cibles (ordre d'application stable, `ghost` séquentiel)
 - [x] Règles de détection Sigma exportées avec technique ATT&CK, contre-mesures MITRE D3FEND, faux positifs et angle mort
+- [x] Boucle adaptative : le plan de vérification est réellement exécuté (lecture seule) et les probabilités sont révisées par les preuves recueillies
 - [x] Calibration des probabilités annoncées (Brier, ECE, intervalle de Wilson, refus de conclure sur petit échantillon)
 - [ ] Tableau de bord web (FastAPI + HTMX)

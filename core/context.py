@@ -115,6 +115,10 @@ class Context:
     detection: Any = None
     #: Calibration des probabilités annoncées — voir core.calibration.
     calibration: Any = None
+    #: Bilan de la boucle adaptative (plan exécuté, probabilités révisées) —
+    #: voir core.adaptive. ``None`` si la boucle n'a pas tourné : le rapport
+    #: n'invente alors aucune vérification.
+    adaptive: Any = None
     #: Rapport d'investigation (compatibilité historique).
     investigation: Any = None
     #: Sessions web authentifiées obtenues pendant la mission, indexées par

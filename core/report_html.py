@@ -29,6 +29,8 @@ from core.reporting import (
     _finding_report_fields,
     _finding_steps,
     _risk_score,
+    adaptive_paragraphs,
+    adaptive_rows,
     attack_step_parts,
     calibration_paragraphs,
     decision_paragraphs,
@@ -41,6 +43,7 @@ from core.reporting import (
     hypothesis_target,
     investigation_consequence,
     path_rows,
+    plan_rows,
     remediation_rows,
     risk_rows,
     service_provenance_label,
@@ -255,6 +258,42 @@ def generate_html(ctx: Context, out_path: str | Path, stealth_name: str | None =
                          f"<td>{escape(hypothesis_status_label(row))}</td>"
                          f"<td>{row['cvss']:.1f}</td><td>{row['expected']:.1f}</td></tr>")
             h.append("</table>")
+
+    # --- Plan de vérification + boucle adaptative --------------------------- #
+    # Le HTML n'affichait pas le plan de vérification alors que le Markdown et
+    # le PDF le publiaient : les quatre formats doivent raconter la même chose.
+    plan = plan_rows(ctx)
+    adaptive = adaptive_paragraphs(ctx)
+    if plan or adaptive:
+        h.append("<h2>Plan de vérification et boucle adaptative</h2>")
+        if plan:
+            h.append("<table><tr><th>#</th><th>Phase</th><th>Action</th>"
+                     "<th>Cible</th><th>Valeur attendue</th></tr>")
+            for action in plan:
+                h.append(f"<tr><td>{action['order']}</td>"
+                         f"<td>{escape(action['phase'])}</td>"
+                         f"<td>{escape(action['action'])}</td>"
+                         f"<td><code>{escape(action['host'])}</code></td>"
+                         f"<td>{action['expected']:.2f}</td></tr>")
+            h.append("</table>")
+        if adaptive:
+            h.append("<h3>Ce que le moteur a appris en agissant</h3><ul>")
+            for line in adaptive:
+                h.append(f"<li>{escape(line)}</li>")
+            h.append("</ul>")
+            verifications = adaptive_rows(ctx)
+            if verifications:
+                h.append("<table><tr><th>Tour</th><th>Cible</th><th>Hypothèse</th>"
+                         "<th>Vérification</th><th>Verdict</th><th>Probabilité</th></tr>")
+                for row in verifications:
+                    h.append(f"<tr><td>{row['round']}</td>"
+                             f"<td><code>{escape(row['target'])}</code></td>"
+                             f"<td>{escape(row['title'])}</td>"
+                             f"<td>{escape(row['check'])}</td>"
+                             f"<td>{escape(row['outcome_label'])}</td>"
+                             f"<td>{row['probability_before']:.2f} -> "
+                             f"{row['probability_after']:.2f}</td></tr>")
+                h.append("</table>")
 
     # --- Investigation adaptative ------------------------------------------- #
     investigation = getattr(ctx, "investigation", None)

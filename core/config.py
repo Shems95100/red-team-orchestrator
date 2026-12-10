@@ -72,6 +72,14 @@ class Settings:
     max_attack_paths: int = 8
     max_path_depth: int = 4
 
+    # --- Boucle adaptative (planifier, agir, réviser) ----------------------- #
+    #: Nombre de re-planifications après recueil de preuves. 0 désactive la
+    #: boucle : le plan reste alors une intention affichée dans le rapport.
+    adaptive_rounds: int = 2
+    #: Nombre maximal de vérifications en lecture seule par mission. C'est une
+    #: borne de bruit sur la cible, pas un objectif à atteindre.
+    adaptive_budget: int = 6
+
     # --- Parallélisme (recon) ---------------------------------------------- #
     #: Nombre d'hôtes scannés simultanément. Mis à 1, la recon redevient
     #: strictement séquentielle ; le profil ``ghost`` l'impose de toute façon.
@@ -126,6 +134,8 @@ class Settings:
             "max_plan_actions": "MAX_PLAN_ACTIONS",
             "max_attack_paths": "MAX_ATTACK_PATHS",
             "max_path_depth": "MAX_PATH_DEPTH",
+            "adaptive_rounds": "ADAPTIVE_ROUNDS",
+            "adaptive_budget": "ADAPTIVE_BUDGET",
             "max_parallel_hosts": "MAX_PARALLEL_HOSTS",
             "log_level": "LOG_LEVEL",
             "log_file": "LOG_FILE",
@@ -193,6 +203,10 @@ class Settings:
             raise ConfigError("http_max_bytes doit être > 0")
         if self.max_path_depth < 1:
             raise ConfigError("max_path_depth doit être >= 1")
+        if self.adaptive_rounds < 0:
+            raise ConfigError("adaptive_rounds doit être >= 0")
+        if self.adaptive_budget < 0:
+            raise ConfigError("adaptive_budget doit être >= 0")
         if not self.nvd_base_url.startswith("https://"):
             raise ConfigError("nvd_base_url doit utiliser https:// (la clé API ne doit jamais transiter en clair)")
 
