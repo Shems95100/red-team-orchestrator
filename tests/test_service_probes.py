@@ -16,13 +16,14 @@ from ftplib import error_perm, error_temp
 
 import pytest
 
-from core.adaptive import PROBE_FOR_HYPOTHESIS
+from core.adaptive import PROBE_FOR_HYPOTHESIS, _probe_target
 from core.context import Context, Service
 from core.investigation import (
     Confidence,
     Hypothesis,
     ProbeOutcome,
 )
+from core.reasoning import reason
 from core.scope import Scope, ScopeViolation
 from modules import verification_probes as vp
 from modules.verification_probes import (
@@ -375,3 +376,37 @@ class TestWiring:
         assert AnonymousFtpProbe().applies_to(
             Hypothesis(target=HOST, vuln_type="web-probe", title="En-têtes manquants")
         ) is False
+
+
+class TestEndToEndWiring:
+    """Du service découvert jusqu'à la probe : la chaîne est réellement fermée.
+
+    Sans ce test, les deux probes pouvaient exister, être mappées et être testées
+    individuellement sans jamais pouvoir s'exécuter en mission — parce que le
+    raisonneur ne produisait pas l'hypothèse, ou parce que la vue présentée par
+    la boucle adaptative ne passait pas le filtre de la probe.
+    """
+
+    def test_reasoning_produces_verifiable_ftp_and_telnet_hypotheses(self):
+        ctx = _ctx(
+            Service(host=HOST, port=21, name="ftp", method="probed"),
+            Service(host=HOST, port=23, name="telnet", method="probed"),
+        )
+
+        result = reason(ctx, _scope())
+        keys = {hyp.template.key for hyp in result.hypotheses}
+        assert {"ftp-anonymous", "telnet-cleartext"} <= keys
+
+        probes = {probe.name: probe for probe in default_verification_probes()}
+        checkable = 0
+        for hyp in result.hypotheses:
+            name = PROBE_FOR_HYPOTHESIS.get(hyp.template.key)
+            if name is None:
+                continue
+            probe = probes[name]
+            # Exactement la vue que `run_adaptive` construit pour ses probes.
+            assert probe.applies_to(_probe_target(hyp)) is True
+            assert probe.preconditions_met(_probe_target(hyp), ctx) is True
+            checkable += 1
+
+        assert checkable >= 2
