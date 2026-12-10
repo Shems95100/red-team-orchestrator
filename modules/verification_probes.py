@@ -7,8 +7,9 @@ tournait pour rien et le rapport affichait « 0 test ». Ce module fournit les
 
 Principe commun à toutes les probes ci-dessous :
 
-* **lecture seule** (`Risk.SAFE`) : une requête GET, aucune écriture, aucun
-  payload d'exploitation. Rien qui puisse modifier la cible ou alerter un tiers ;
+* **lecture seule** (`Risk.SAFE`) : une requête GET ou une conversation de
+  protocole minimale (bannière FTP/Telnet), aucune écriture, aucun payload
+  d'exploitation. Rien qui puisse modifier la cible ou alerter un tiers ;
 * **périmètre vérifié** : chaque requête passe par ``guard(scope, host, port)``
   puis par ``scoped_request``, qui refuse une redirection hors périmètre ;
 * **verdict honnête** : ``SUPPORTS`` si l'indice est réellement observé,
@@ -24,9 +25,11 @@ CVE. Une bannière n'est pas une preuve d'exploitation, et le code le dit.
 from __future__ import annotations
 
 import contextlib
+import ftplib
 import re
 import socket
 import ssl
+from collections.abc import Iterable
 
 from core.context import Context, Service
 from core.investigation import (
@@ -89,6 +92,36 @@ def web_base_url(service: Service) -> str:
     return f"{scheme}://{service.host}:{service.port}"
 
 
+def service_for(
+    ctx: Context,
+    host: str,
+    service_key: str = "",
+    ports: Iterable[int] = (),
+    names: Iterable[str] = (),
+) -> Service | None:
+    """Service non-HTTP visé par une hypothèse, ou premier service du bon type.
+
+    Même règle de provenance que :func:`web_service_for` : quand l'hypothèse
+    désigne un service précis (``service_key``), on ne se rabat **pas** sur un
+    autre port. Une preuve attribuée au mauvais service est pire qu'aucune
+    preuve, parce qu'elle est irreproductible.
+    """
+    wanted_ports = {int(port) for port in ports}
+    wanted_names = {str(name).lower() for name in names}
+    fallback: Service | None = None
+    for service in ctx.all_services():
+        if service.host != host:
+            continue
+        if service.port not in wanted_ports and (service.name or "").lower() not in wanted_names:
+            continue
+        if service_key:
+            if service.key() == service_key:
+                return service
+            continue
+        fallback = fallback or service
+    return fallback
+
+
 class WebVerificationProbe(Probe):
     """Base des probes web : lecture seule, filtrée par mots-clés du constat.
 
@@ -135,6 +168,36 @@ class WebVerificationProbe(Probe):
             ProbeOutcome.BLOCKED,
             note=f"Requête impossible sur {url} : {type(exc).__name__}",
         )
+
+
+class ServiceProbe(Probe):
+    """Base des probes qui parlent à un service non-HTTP (FTP, Telnet…).
+
+    Elles restent en lecture seule : aucun identifiant n'est deviné, le seul
+    compte essayé est ``anonymous`` (norme FTP), et Telnet est seulement écouté.
+    Le filtre par mots-clés du titre évite qu'une hypothèse « FTP anonyme » soit
+    « vérifiée » en se connectant à un service sans rapport.
+    """
+
+    risk = Risk.SAFE
+    keywords: tuple[str, ...] = ()
+    timeout: float = 8.0
+    #: Ports et noms usuels du protocole concerné, renseignés par la sous-classe.
+    ports: tuple[int, ...] = ()
+    names: tuple[str, ...] = ()
+
+    def applies_to(self, hyp: Hypothesis) -> bool:
+        if not super().applies_to(hyp):
+            return False
+        title = hyp.title.lower()
+        return not self.keywords or any(word in title for word in self.keywords)
+
+    def service(self, hyp: Hypothesis, ctx: Context) -> Service | None:
+        """Service exact visé par l'hypothèse (provenance du constat)."""
+        return service_for(ctx, hyp.target, hypothesis_service(hyp), self.ports, self.names)
+
+    def preconditions_met(self, hyp: Hypothesis, ctx: Context) -> bool:
+        return self.service(hyp, ctx) is not None
 
 
 # --------------------------------------------------------------------------- #
@@ -618,6 +681,241 @@ class TlsConfigProbe(WebVerificationProbe):
         )
 
 
+# --------------------------------------------------------------------------- #
+# 8. Accès FTP anonyme
+# --------------------------------------------------------------------------- #
+#: Compte conventionnel de l'accès anonyme FTP (RFC 1635).
+ANONYMOUS_FTP_USER = "anonymous"
+
+#: Mot de passe conventionnel des clients FTP pour le compte anonyme (RFC 1635).
+#: Ce n'est pas un secret : il identifie le client, il ne devine rien.
+ANONYMOUS_FTP_EMAIL = "rto@example.invalid"
+
+#: Texte d'un refus 5xx qui relève d'une **politique de transport**, pas d'un
+#: refus d'anonymat. « 534 Policy requires SSL » ne dit pas que le compte
+#: anonyme est fermé : il dit qu'il faut d'abord chiffrer. Le lire comme un
+#: démenti retirerait du rapport un accès anonyme bien réel.
+TLS_POLICY_RE = re.compile(r"(?i)\b(ssl|tls|encrypt\w*|chiffr\w*)\b")
+
+
+def _unverified_tls_context() -> ssl.SSLContext:
+    """Contexte TLS volontairement non vérifiant, pour du **diagnostic**.
+
+    La probe ne juge pas la validité du certificat (c'est le rôle de
+    :class:`TlsConfigProbe`) : elle veut seulement savoir si le compte anonyme
+    est accepté. Refuser un certificat auto-signé de labo ferait échouer le test
+    pour une raison sans rapport avec la question posée.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+class AnonymousFtpProbe(ServiceProbe):
+    """Vérifie qu'un serveur FTP accepte réellement le compte ``anonymous``.
+
+    L'hypothèse ``ftp-anonymous`` reposait sur la seule présence du port 21.
+    La probe tente le login conventionnel — aucune liste de mots de passe, aucun
+    téléchargement, aucune écriture — puis rend la main. Un refus explicite
+    (par exemple 530 *Permission denied*) démentit l'hypothèse, ce qui a autant
+    de valeur que sa confirmation.
+
+    Trois nuances qui évitent autant de faux verdicts : un serveur qui annonce
+    ``AUTH TLS`` est d'abord chiffré (sinon le refus porterait sur le transport) ;
+    un refus motivé par le chiffrement n'est pas un refus d'anonymat ; et une
+    impossible négociation TLS donne « non testé », jamais « pas d'accès ».
+    """
+
+    name = "verify-anonymous-ftp"
+    keywords = ("ftp",)
+    ports = (21, 2121)
+    names = ("ftp",)
+
+    def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
+        service = self.service(hyp, ctx)
+        if service is None:  # pragma: no cover - garanti par preconditions_met
+            return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service FTP connu")
+
+        guard(scope, service.host, port=service.port)
+        target = service.key()
+        # S321 vise l'usage de FTP pour transporter des données. Ici, FTP est la
+        # cible de l'audit : on se connecte pour constater l'accès anonyme, sans
+        # jamais transférer de fichier. `FTP_TLS` reste un client FTP simple tant
+        # que le serveur n'annonce pas AUTH TLS : aucune négociation n'est forcée.
+        client = ftplib.FTP_TLS(context=_unverified_tls_context())  # noqa: S321
+        try:
+            return self._attempt(client, target, service)
+        finally:
+            # `quit()` sur un client jamais connecté lève AttributeError : on
+            # ferme « au mieux », une session laissée ouverte ne doit pas faire
+            # échouer le diagnostic.
+            with contextlib.suppress(*ftplib.all_errors, AttributeError):
+                client.quit()
+
+    def _attempt(self, client: ftplib.FTP, target: str, service: Service) -> ProbeResult:
+        """Mène la conversation jusqu'au verdict, sans jamais deviner de secret."""
+        try:
+            client.connect(service.host, service.port, timeout=self.timeout)
+            welcome = client.getwelcome()
+        except ftplib.all_errors as exc:  # inclut OSError et EOFError
+            return ProbeResult(
+                ProbeOutcome.BLOCKED,
+                note=f"Connexion FTP impossible sur {target} : {type(exc).__name__}",
+            )
+
+        # Un serveur FTPS explicite annonce AUTH TLS dans FEAT. S'authentifier en
+        # clair y est refusé pour raison de transport, pas d'anonymat : on chiffre
+        # donc la session avant de conclure quoi que ce soit.
+        encrypted = "auth tls" in self._features(client)
+        if encrypted:
+            try:
+                client.auth()
+            except ftplib.all_errors as exc:
+                return ProbeResult(
+                    ProbeOutcome.INCONCLUSIVE,
+                    evidence=f"{target} : « {welcome} »",
+                    note=(
+                        "AUTH TLS annoncé mais négociation impossible "
+                        f"({type(exc).__name__}) : le login anonyme n'a pas pu être évalué."
+                    ),
+                )
+
+        try:
+            reply = self._login_anonymous(client)
+        except ftplib.error_perm as exc:
+            if not encrypted and TLS_POLICY_RE.search(str(exc)):
+                return ProbeResult(
+                    ProbeOutcome.INCONCLUSIVE,
+                    evidence=f"{target} : « {welcome} » ; USER anonymous -> {exc}",
+                    note=(
+                        "Le serveur exige un canal chiffré avant l'authentification : "
+                        "l'accès anonyme n'a pas pu être mesuré en clair. Aucune "
+                        "conclusion n'est tirée d'un refus de politique de transport."
+                    ),
+                )
+            return ProbeResult(
+                ProbeOutcome.REFUTES,
+                evidence=f"{target} : « {welcome} » ; USER anonymous -> {exc}",
+                note="Le serveur refuse l'accès anonyme : le constat est écarté.",
+            )
+        except ftplib.all_errors as exc:
+            return ProbeResult(
+                ProbeOutcome.INCONCLUSIVE,
+                evidence=f"{target} : « {welcome} »",
+                note=f"Réponse inattendue au login anonyme : {type(exc).__name__}",
+            )
+
+        transport = "en TLS (AUTH TLS)" if encrypted else "en clair"
+        return ProbeResult(
+            ProbeOutcome.SUPPORTS,
+            new_confidence=Confidence.CONFIRMED,
+            impact=ImpactStatus.THEORETICAL,
+            evidence=f"{target} : « {welcome} » ; login anonyme accepté {transport} -> {reply}",
+        )
+
+    @staticmethod
+    def _login_anonymous(client: ftplib.FTP) -> str:
+        """Envoie ``USER`` puis ``PASS`` sans passer par ``FTP_TLS.login()``.
+
+        Piège réel : ``FTP_TLS.login()`` commence par envoyer ``AUTH TLS`` (son
+        paramètre ``secure`` vaut ``True`` par défaut). Sur un serveur FTP en
+        clair, ce ``AUTH`` reçoit un 500 et le refus était attribué à l'anonymat
+        — donc un faux démenti sur *tous* les serveurs FTP classiques. La
+        conversation est donc menée ici, explicitement, une commande à la fois.
+        """
+        reply = client.sendcmd(f"USER {ANONYMOUS_FTP_USER}")
+        if not reply.startswith("3"):
+            # Le serveur a déjà tranché (par exemple 230) : pas de mot de passe.
+            return reply
+        return client.sendcmd(f"PASS {ANONYMOUS_FTP_EMAIL}")
+
+    @staticmethod
+    def _features(client: ftplib.FTP) -> str:
+        """Réponse de ``FEAT`` en minuscules, ou chaîne vide si non supporté.
+
+        Beaucoup de serveurs répondent 500 à ``FEAT`` : c'est normal, pas une
+        erreur. L'absence de cette information ne doit jamais faire échouer la
+        probe, seulement la priver du test chiffré.
+        """
+        try:
+            return client.sendcmd("FEAT").lower()
+        except ftplib.all_errors:
+            return ""
+
+
+# --------------------------------------------------------------------------- #
+# 9. Telnet en clair
+# --------------------------------------------------------------------------- #
+#: Invite d'authentification typique d'un serveur Telnet.
+TELNET_PROMPT_RE = re.compile(r"(?i)\b(login|username|user|password)\s*[:>]")
+
+#: Octet de commande Telnet (IAC) : sa présence prouve le protocole lui-même.
+TELNET_IAC = 0xFF
+
+
+class TelnetExposureProbe(ServiceProbe):
+    """Écoute la bannière d'un service Telnet, sans jamais s'authentifier.
+
+    La probe n'envoie **aucune** commande : elle ouvre la connexion, lit ce que
+    le serveur annonce, puis ferme. Trois verdicts utiles : négociation Telnet
+    ou invite de login (``SUPPORTS``), bannière SSH sur le port 23 (``REFUTES``,
+    le port est mal attribué), silence (``INCONCLUSIVE``).
+    """
+
+    name = "verify-telnet-cleartext"
+    keywords = ("telnet",)
+    ports = (23, 2323)
+    names = ("telnet",)
+    banner_timeout: float = 4.0
+
+    def run(self, hyp: Hypothesis, ctx: Context, scope: Scope) -> ProbeResult:
+        service = self.service(hyp, ctx)
+        if service is None:  # pragma: no cover - garanti par preconditions_met
+            return ProbeResult(ProbeOutcome.BLOCKED, note="aucun service Telnet connu")
+
+        guard(scope, service.host, port=service.port)
+        target = service.key()
+        try:
+            with socket.create_connection((service.host, service.port), timeout=self.timeout) as sock:
+                sock.settimeout(self.banner_timeout)
+                try:
+                    data = sock.recv(1024)
+                except TimeoutError:
+                    data = b""
+        except OSError as exc:
+            return ProbeResult(
+                ProbeOutcome.BLOCKED,
+                note=f"Connexion impossible sur {target} : {type(exc).__name__}",
+            )
+
+        text = data.decode("latin-1", "replace")
+        printable = "".join(char if char.isprintable() else "." for char in text).strip()
+        if text.startswith("SSH-"):
+            return ProbeResult(
+                ProbeOutcome.REFUTES,
+                evidence=f"{target} : « {printable} »",
+                note="Ce port parle SSH, pas Telnet : le constat est écarté.",
+            )
+        if TELNET_IAC in data or TELNET_PROMPT_RE.search(text):
+            return ProbeResult(
+                ProbeOutcome.SUPPORTS,
+                new_confidence=Confidence.CONFIRMED,
+                impact=ImpactStatus.THEORETICAL,
+                evidence=f"{target} : « {printable or '<négociation Telnet>'} »",
+            )
+        if not data:
+            return ProbeResult(
+                ProbeOutcome.INCONCLUSIVE,
+                note=f"{target} accepte la connexion mais n'annonce rien : protocole non identifié.",
+            )
+        return ProbeResult(
+            ProbeOutcome.INCONCLUSIVE,
+            evidence=f"{target} : « {printable} »",
+            note="Réponse non identifiable comme du Telnet : pas de conclusion.",
+        )
+
+
 def default_verification_probes() -> list[Probe]:
     """Probes enregistrées par défaut : toutes en lecture seule.
 
@@ -632,19 +930,25 @@ def default_verification_probes() -> list[Probe]:
         SecretExposureProbe(),
         DirectoryListingProbe(),
         TlsConfigProbe(),
+        AnonymousFtpProbe(),
+        TelnetExposureProbe(),
     ]
 
 
 __all__ = [
     "AdminSurfaceProbe",
+    "AnonymousFtpProbe",
     "CookieFlagsProbe",
     "DirectoryListingProbe",
     "SecretExposureProbe",
     "SecurityHeadersProbe",
+    "ServiceProbe",
+    "TelnetExposureProbe",
     "TlsConfigProbe",
     "VersionDisclosureProbe",
     "WebVerificationProbe",
     "default_verification_probes",
+    "service_for",
     "tls_service_for",
     "web_base_url",
     "web_service_for",

@@ -358,15 +358,27 @@ mauvaise hypothèse est pire que pas de preuve. Ce que la boucle ne peut pas
 tester est listé comme non vérifiable, et un service qui ne répond pas est
 abandonné au lieu d'être martelé.
 
-Les sept probes livrées sont toutes en **lecture seule** : en-têtes de sécurité,
+Les neuf probes livrées sont toutes en **lecture seule** : en-têtes de sécurité,
 divulgation de version, attributs de cookie, surface d'administration, secrets
-exposés, listing de répertoire et configuration TLS. Les deux dernières ont été
-validées contre de vrais serveurs locaux, dans les deux sens : un serveur qui
-liste son répertoire est confirmé, un serveur qui ne le liste pas écarte le
-constat ; un serveur limité à TLS 1.2+ est déclaré conforme, un serveur qui
-accepte encore TLS 1.0 est signalé. Le cas « le refus vient de ma bibliothèque
-TLS, pas de la cible » est traité à part : il produit « non testé », jamais
-« conforme ».
+exposés, listing de répertoire, configuration TLS, accès FTP anonyme et Telnet
+en clair. Les quatre dernières ont été validées contre de vrais serveurs locaux,
+dans **les deux sens** : un serveur qui liste son répertoire est confirmé, un
+serveur qui ne le liste pas écarte le constat ; un serveur limité à TLS 1.2+ est
+déclaré conforme, un serveur qui accepte encore TLS 1.0 est signalé ; un serveur
+FTP qui accepte `anonymous` est confirmé, un refus explicite `530` écarte
+l'hypothèse ; un port qui négocie Telnet est confirmé, une bannière SSH sur le
+port 23 est démentie. Le cas « le refus vient de ma bibliothèque TLS, pas de la
+cible » est traité à part : il produit « non testé », jamais « conforme ».
+
+Les probes FTP et Telnet ne devinent aucun secret : le seul compte essayé est
+`anonymous`, la seule action sur Telnet est une **écoute** de bannière, et rien
+n'est téléchargé ni écrit. Deux pièges ont été mesurés, pas supposés. D'abord,
+`FTP_TLS.login()` envoie `AUTH TLS` *avant* `USER` : sur un serveur FTP en
+clair, ce `AUTH` reçoit un 500 et le refus était attribué à l'anonymat — donc un
+faux démenti sur tous les serveurs FTP classiques. La conversation est donc
+menée commande par commande. Ensuite, un serveur FTPS explicite refuse
+l'authentification en clair pour raison de **transport**, pas d'anonymat : ce
+cas, comme une négociation TLS impossible, rend « non testé ».
 
 Chaque probe est en outre liée au **service exact** de l'hypothèse, pas au
 premier service venu de l'hôte : sur une machine qui expose du HTTP en clair
@@ -443,13 +455,13 @@ ligne de commande (visible dans `ps` et l'historique du shell).
 ## Qualité & tests
 
 ```bash
-python -m pytest -q                     # 699 tests, aucun accès réseau
+python -m pytest -q                     # 772 tests, aucun accès réseau
 python -m pytest --cov=core --cov-report=term-missing
 python -m ruff check .
 ```
 
-- **699 tests** passent en moins de 19 secondes ; Nmap, le NVD et `smbclient` sont simulés.
-- **Couverture : 93 % sur `core/`, 88 % sur `core/` + `modules/`** (mesurée, non estimée) ;
+- **772 tests** passent en moins de 19 secondes ; Nmap, le NVD et `smbclient` sont simulés.
+- **Couverture : 93 % sur `core/`, 89 % sur `core/` + `modules/`** (mesurée, non estimée) ;
   la CI échoue sous 80 %.
 - **ruff** : zéro avertissement (configuration dans `pyproject.toml`).
 - CI GitHub Actions : lint + tests sur Python 3.11, 3.12 et 3.13.
@@ -649,5 +661,6 @@ et rappelle qu'un scan sans résultat ne prouve pas l'absence de faille.
 - [x] Règles de détection Sigma exportées avec technique ATT&CK, contre-mesures MITRE D3FEND, faux positifs et angle mort
 - [x] Boucle adaptative : le plan de vérification est réellement exécuté (lecture seule) et les probabilités sont révisées par les preuves recueillies
 - [x] Provenance des preuves : chaque probe vise le service exact de l'hypothèse — aucune preuve TLS n'est plus attribuée à un port en clair
+- [x] Probes de service non-HTTP : accès FTP anonyme et Telnet en clair, validés par sockets réels avec les cas de refus
 - [x] Calibration des probabilités annoncées (Brier, ECE, intervalle de Wilson, refus de conclure sur petit échantillon)
 - [ ] Tableau de bord web (FastAPI + HTMX)

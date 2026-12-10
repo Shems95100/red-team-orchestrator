@@ -41,7 +41,10 @@ def test_public_metadata_files_are_not_reported_as_exposures(monkeypatch):
     monkeypatch.setattr(module.rate, "wait", lambda _host: None)
     monkeypatch.setattr(module.stealth, "sleep", lambda: None)
 
-    def fake_get(url, head=False):
+    def fake_get(url, head=False, scope=None):
+        # Signature alignée sur `HttpEnum._get` : le périmètre est ignoré ici,
+        # puisque ce test remplace entièrement la couche réseau.
+        del head, scope
         if url.endswith("robots.txt"):
             return 200, {}, "User-agent: *\nDisallow: /private\n"
         if url.endswith("sitemap.xml"):

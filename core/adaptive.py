@@ -74,6 +74,9 @@ PROBE_FOR_HYPOTHESIS: dict[str, str] = {
     "http-admin-panel": "verify-admin-surface",
     "http-directory-listing": "verify-directory-listing",
     "tls-weak-config": "verify-tls-config",
+    # Services non-HTTP : la probe parle le protocole lui-même, en lecture seule.
+    "ftp-anonymous": "verify-anonymous-ftp",
+    "telnet-cleartext": "verify-telnet-cleartext",
 }
 
 #: Libellés français des verdicts, pour le rapport.

@@ -16,7 +16,9 @@ from __future__ import annotations
 import logging
 import re
 import socket
+from collections.abc import Sequence
 from dataclasses import dataclass
+from urllib.parse import urljoin, urlparse
 
 from core.config import Settings
 from core.context import Context, Finding
@@ -26,6 +28,45 @@ from core.scope import Scope, ScopeViolation, guard
 from modules.base import Module
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+#: Balise ``<script src=...>`` : les clés d'API vivent plus souvent dans les
+#: bundles JavaScript que dans le HTML. Le module annonçait « rechercher dans le
+#: JS lié » dans ses étapes de reproduction sans jamais le télécharger : l'étape
+#: n'était donc pas reproductible avec l'outil lui-même.
+SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+#: Nombre maximal de scripts analysés par page. Borne volontaire : un site
+#: moderne référence des dizaines de bundles, et l'OSINT doit rester discret.
+MAX_SCRIPTS = 5
+
+
+def script_urls(body: str, page_url: str, limit: int = MAX_SCRIPTS) -> list[str]:
+    """URLs des scripts **de même origine** référencés par la page.
+
+    Les ressources d'un CDN tiers sont écartées : les télécharger sortirait du
+    périmètre de la cible et attribuerait à celle-ci un secret qui ne lui
+    appartient pas. Les doublons sont éliminés et le résultat est borné.
+    """
+    page = urlparse(page_url)
+    origin = (page.scheme, page.netloc)
+    limit = max(0, limit)
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in SCRIPT_SRC_RE.findall(body):
+        if len(found) >= limit:
+            break
+        candidate = urljoin(page_url, raw.strip())
+        parsed = urlparse(candidate)
+        if parsed.scheme not in ("http", "https"):
+            continue
+        if (parsed.scheme, parsed.netloc) != origin:
+            continue
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        found.append(candidate)
+    return found
+
 
 # --------------------------------------------------------------------------- #
 # Détection de secrets exposés
@@ -165,8 +206,10 @@ class OsintRecon(Module):
     phase = "recon"
     attack_refs = ["T1591", "T1589", "T1596"]
 
-    def __init__(self, settings: Settings | None = None):
+    def __init__(self, settings: Settings | None = None, max_scripts: int = MAX_SCRIPTS):
         self.settings = settings or Settings()
+        #: Borne du nombre de scripts liés analysés par page (0 = aucun).
+        self.max_scripts = max(0, max_scripts)
 
     def should_run(self, ctx: Context) -> bool:
         return bool(ctx.hosts)
@@ -220,26 +263,58 @@ class OsintRecon(Module):
         body = self._get(url, scope)
         if not body:
             return
-        emails = sorted(set(EMAIL_RE.findall(body)))
+        # Les bundles JavaScript contiennent souvent ce que le HTML ne montre
+        # pas (clés d'API, URLs internes). On les télécharge réellement, en
+        # restant sur la même origine et sous une borne stricte.
+        scripts = [
+            (script, self._get(script, scope))
+            for script in script_urls(body, url, self.max_scripts)
+        ]
+        scripts = [(script, text) for script, text in scripts if text]
+        where = f"{url} (+{len(scripts)} script(s) lié(s))" if scripts else url
+
+        corpus = "\n".join([body, *(text for _, text in scripts)])
+        emails = sorted(set(EMAIL_RE.findall(corpus)))
         if emails:
             ctx.add_finding(Finding(
                 host=host, title=f"{len(emails)} e-mail(s) exposé(s) dans la page",
                 severity="low", confidence="firm",
                 detail="E-mails : " + ", ".join(emails[:10]),
-                evidence=url, source_module=self.name, attack_refs=["T1589"],
+                evidence=where, source_module=self.name, attack_refs=["T1589"],
                 steps=[f"curl -s {url}", "Extraire les adresses e-mail (utiles pour du spray/OSINT)."],
             ))
-        self._check_secrets(ctx, host, url, body)
+        self._check_secrets(ctx, host, url, body, scripts)
 
-    def _check_secrets(self, ctx: Context, host: str, url: str, body: str) -> None:
+    def _check_secrets(
+        self,
+        ctx: Context,
+        host: str,
+        url: str,
+        body: str,
+        extra: Sequence[tuple[str, str]] = (),
+    ) -> None:
         """Signale un secret **uniquement** sur une preuve d'affectation.
 
-        Le rapport ne doit jamais recopier la valeur : seul le nom de la variable
-        et une version masquée apparaissent, comme pour les identifiants.
+        ``extra`` contient les scripts liés réellement téléchargés : la fuite la
+        plus fréquente en pratique est une clé laissée dans un bundle JS, pas
+        dans le HTML. Le rapport ne recopie jamais la valeur : seuls le nom de la
+        variable, une version masquée et l'emplacement apparaissent.
         """
-        findings = detect_secrets(body)
-        if not findings:
+        hits = list(detect_secrets(body))
+        locations = {url} if hits else set()
+        for js_url, js_body in extra:
+            found = detect_secrets(js_body)
+            if found:
+                hits.extend(found)
+                locations.add(js_url)
+        if not hits:
             return
+
+        # Une même clé peut apparaître dans le HTML et dans deux bundles.
+        unique: dict[tuple[str, str], SecretHit] = {}
+        for hit in hits:
+            unique.setdefault((hit.kind, hit.key), hit)
+        findings = list(unique.values())
 
         strongest = "high" if any(f.severity == "high" for f in findings) else "medium"
         confidence = "firm" if strongest == "high" else "tentative"
@@ -247,13 +322,15 @@ class OsintRecon(Module):
             f"{f.kind} « {f.key} » (valeur masquée {f.masked}, {f.length} caractères)"
             for f in findings[:3]
         )
+        places = ", ".join(sorted(locations)[:3])
         ctx.add_finding(Finding(
             host=host,
             title="Secret potentiellement exposé dans le contenu web",
             severity=strongest,
             confidence=confidence,
             detail=(
-                f"{described}. Une affectation de type « nom = valeur » a été trouvée dans la page. "
+                f"{described}. Une affectation de type « nom = valeur » a été trouvée. "
+                f"Emplacement : {places}. "
                 "À vérifier manuellement : il peut s'agir d'une vraie clé ou d'un exemple. "
                 "La valeur n'est volontairement pas reproduite dans ce rapport."
             ),

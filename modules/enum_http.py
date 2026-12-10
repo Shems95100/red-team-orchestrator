@@ -51,6 +51,11 @@ AUDIT_PATHS = [
 ]
 PUBLIC_METADATA_PATHS = {"robots.txt", "sitemap.xml", ".well-known/security.txt"}
 
+#: Statuts par lesquels un serveur signale qu'il n'implémente pas ``HEAD``.
+#: Analyser les en-têtes d'une page d'erreur 405 reviendrait à constater
+#: l'absence de protections sur une réponse que l'application n'a jamais servie.
+HEAD_REFUSED = frozenset({405, 501})
+
 
 # --------------------------------------------------------------------------- #
 # Signatures de contenu (fonctions PURES -> testables sans réseau)
@@ -128,12 +133,27 @@ class HttpEnum(Module):
     def _fingerprint(self, ctx: Context, host: str, base: str, scope: Scope | None = None) -> None:
         self.rate.wait(host)
         self.stealth.sleep()
-        _, headers, _ = self._get(base, head=True, scope=scope)
+        status, headers, _ = self._get(base, head=True, scope=scope)
         if headers is None:
             ctx.log(self.name, f"{base} injoignable — rien à signaler.")
             return
-        server = headers.get("Server", "")
-        powered = headers.get("X-Powered-By", "")
+        if status in HEAD_REFUSED:
+            # Serveur sans support de HEAD (fréquent derrière un proxy ou un
+            # framework minimal) : analyser sa page d'erreur produirait un faux
+            # « en-têtes manquants » sur une réponse que l'appli n'a jamais servie.
+            self.rate.wait(host)
+            self.stealth.sleep()
+            _, headers, _ = self._get(base, scope=scope)
+            if headers is None:
+                ctx.log(self.name, f"{base} : HEAD refusé (HTTP {status}) et GET injoignable.")
+                return
+            ctx.log(self.name, f"{base} refuse HEAD (HTTP {status}) : analyse via GET.")
+        # Les noms d'en-têtes sont sensibles à la casse en HTTP : un serveur qui
+        # envoie « content-security-policy » en minuscules passait pour dépourvu
+        # de l'en-tête et produisait un faux constat. Tout est normalisé.
+        lowered = {str(key).lower(): value for key, value in headers.items()}
+        server = lowered.get("server", "")
+        powered = lowered.get("x-powered-by", "")
         if server or powered:
             ctx.add_finding(Finding(
                 host=host, title="Fingerprint serveur web",
@@ -142,7 +162,16 @@ class HttpEnum(Module):
                 evidence=base, source_module=self.name, attack_refs=["T1595"],
                 steps=[f"curl -sI {base}"],
             ))
-        missing = [h for h in SECURITY_HEADERS if h not in headers]
+        # HSTS n'a de sens qu'en HTTPS : sur du HTTP en clair, son absence est la
+        # conséquence du vrai problème (pas de TLS), pas un en-tête oublié.
+        # `web_probe` appliquait déjà cette règle ; sans elle, les deux modules
+        # divergent sur le même constat, fusionné par la clé `security-headers`.
+        https = base.startswith("https://")
+        missing = [
+            header for header in SECURITY_HEADERS
+            if header.lower() not in lowered
+            and not (header.lower() == "strict-transport-security" and not https)
+        ]
         if missing:
             ctx.add_finding(Finding(
                 host=host, title="En-têtes de sécurité manquants",
@@ -162,9 +191,10 @@ class HttpEnum(Module):
             self.rate.wait(host)
             self.stealth.sleep()
             url = base + path
-            # Sans périmètre explicite (appel de test), on laisse `_get` décider :
-            # en production il refusera de sortir (fail-closed), jamais l'inverse.
-            status, _, body = self._get(url, scope=scope) if scope is not None else self._get(url)
+            # Le périmètre est obligatoire : `_get` lève s'il est absent. Une
+            # variante « sans périmètre » aurait été précisément le trou que le
+            # client réseau unique a fermé (fail-closed, jamais l'inverse).
+            status, _, body = self._get(url, scope=scope)
             if status is None:
                 continue
 

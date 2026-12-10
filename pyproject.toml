@@ -76,6 +76,10 @@ ignore = [
     "RUF059", # variables dépliées non utilisées dans les fixtures
     "SIM117",
 ]
+# Ce fichier teste une probe dont FTP est la **cible** : il doit instancier un
+# client FTP et ses exceptions. Le risque visé par S321 (transporter des données
+# en clair) n'existe pas dans un test hors réseau, avec un client factice.
+"tests/test_service_probes.py" = ["S321"]
 # L'interface graphique manipule des chemins locaux : les règles "security"
 # (S) y produisent surtout du bruit (subprocess, chemins utilisateur).
 "gui.py" = ["S"]
